@@ -1,0 +1,36 @@
+[
+  {
+    "seed": 1337,
+    "evaluations": 66,
+    "candidate_wins": 66,
+    "final_step": 16500,
+    "candidate_final": 3.0155925303697586,
+    "ablation_final": 3.0201953276991844,
+    "final_diff": -0.004602797329425812,
+    "mean_diff": -0.0067544751095049305,
+    "min_diff": -0.01780557632446289,
+    "max_diff": -0.003735765814781189,
+    "step1_loss_candidate": 9.365549087524414,
+    "step1_loss_ablation": 9.365549087524414,
+    "control_final": 3.0083841904997826,
+    "plan_cost": 0.011811137199401855,
+    "recovered_share": 0.3896997597876442
+  },
+  {
+    "seed": 1338,
+    "evaluations": 66,
+    "candidate_wins": 65,
+    "final_step": 16500,
+    "candidate_final": 3.013296566903591,
+    "ablation_final": 3.018612280488014,
+    "final_diff": -0.005315713584423065,
+    "mean_diff": -0.006589593535119837,
+    "min_diff": -0.01834544539451599,
+    "max_diff": 0.0020128488540649414,
+    "step1_loss_candidate": 9.359648704528809,
+    "step1_loss_ablation": 9.359647750854492,
+    "control_final": null,
+    "plan_cost": null,
+    "recovered_share": null
+  }
+]

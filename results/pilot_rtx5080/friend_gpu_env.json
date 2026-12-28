@@ -1,0 +1,16 @@
+{
+  "platform": "Linux-7.3.5-200.fc44.x86_64-x86_64-with-glibc2.43",
+  "python": "3.14.10",
+  "torch": "2.11.0+cu128",
+  "cuda_available": true,
+  "mps_available": false,
+  "gpu_name": "NVIDIA GeForce RTX 5080",
+  "vram_gib": 15.53,
+  "bf16_supported": true,
+  "flash_attn_installed": false,
+  "liger_kernel_installed": false,
+  "resolved_device": "cuda",
+  "resolved_dtype": "bf16",
+  "attn": "sdpa",
+  "loss_backend": "chunked"
+}

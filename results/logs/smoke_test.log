@@ -1,0 +1,36 @@
+﻿wrote C:\Users\Данияр\AppData\Local\Temp\claude\9519414f725d5b3e\3bc7f7c7-a388-4eb7-9378-fce82ebf503b\scratchpad\smoke\data
+  MIX_START_TOKENS=512
+  STAGE1_TOKENS=1536
+  DECAY_TOKENS=1024
+  finished original in 122s
+  finished control in 112s
+  finished candidate in 102s
+{
+  "label": "CPU smoke test; correctness only, not a quality or efficiency result",
+  "tokens_per_update": 512,
+  "context": 64,
+  "validation_rows": 16,
+  "parameters": {
+    "control": 146496016,
+    "candidate": 154925648
+  },
+  "first_update_loss": {
+    "original": 9.414216995239258,
+    "control": 9.414216995239258,
+    "candidate": 9.414216995239258
+  },
+  "logged_target_loss": 10.462189853191376,
+  "rescored_target_loss": 10.462189853191376,
+  "checks": {
+    "control_matches_original_train_py_exactly": true,
+    "candidate_first_update_loss_equals_control": true,
+    "candidate_stops_at_short_plan": true,
+    "control_runs_whole_data_schedule": true,
+    "candidate_final_learning_rate_is_zero": true,
+    "target_saved_once_at_first_scheduled_validation": true,
+    "target_checkpoint_matches_logged_step": true,
+    "target_checkpoint_reproduces_logged_loss": true
+  }
+}
+SMOKE TEST PASSED
+exit=0 seconds=349

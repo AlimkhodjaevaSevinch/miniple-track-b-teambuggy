@@ -1,0 +1,5 @@
+﻿wrote runs\pilot\data
+  MIX_START_TOKENS=2457600
+  STAGE1_TOKENS=3440640
+  DECAY_TOKENS=1474560
+control_seed1337: started 13:33:09

@@ -1,0 +1,14 @@
+# 146M / 154.9M Smoke Check Summary
+Settings: device=cuda, dtype=bf16, attn=sdpa, loss_backend=chunked, micro_batch=10, grad_accum=8, grad_checkpointing=True
+Cached generation check: deferred (flash_attn not installed; will run on RTX 3090 pilot)
+
+## Control vs Ablation train loss on steps 1, 10, 20, 30 (should match closely):
+- step  1: control=9.365503311157227 | ablation=9.365503311157227 | |diff|=0.0
+- step 10: control=8.70040512084961 | ablation=8.700557708740234 | |diff|=0.000152587890625
+- step 20: control=7.471832275390625 | ablation=7.472026348114014 | |diff|=0.00019407272338867188
+- step 30: control=6.675083160400391 | ablation=6.6750688552856445 | |diff|=1.430511474609375e-05
+
+## Speed and Peak Memory:
+- control  : params=146,496,016 | median tok/s=25863.36692606228 | peak_alloc_gib=4.401198863983154 | peak_reserved_gib=5.4453125
+- candidate: params=154,925,648 | median tok/s=25645.63243665659 | peak_alloc_gib=4.534835338592529 | peak_reserved_gib=5.447265625
+- ablation : params=146,496,016 | median tok/s=26528.470036655428 | peak_alloc_gib=4.401197910308838 | peak_reserved_gib=5.4453125

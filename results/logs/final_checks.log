@@ -1,0 +1,83 @@
+date: 2026-11-26 13:51:52
+=== verify_artifacts ===
+PASS: baselines/validation/manifest.json (3 files)
+exit=0
+=== check_starter (Git Bash, system Python) ===
+PASS: 17 Python files, shell syntax, 3B defaults, fresh/resume guards, mandatory references, CPU preflight before GPU access, error propagation.
+No model was trained; no GPU, network, or third-party Python package was used.
+exit=0
+=== unittest ===
+.Downloading 3b checkpoint (0.00 GB)
+.Downloading 3b checkpoint (0.00 GB)
+Downloading 3b checkpoint (0.00 GB)
+Downloading 3b checkpoint (0.00 GB)
+Downloading 3b checkpoint (0.00 GB)
+..Downloading 3b checkpoint (0.00 GB)
+Downloaded and verified: C:\Users\029F~1\AppData\Local\Temp\tmpe9cqld3b\baselines\3b\final_l3_mix.pt
+Already verified: C:\Users\029F~1\AppData\Local\Temp\tmpe9cqld3b\baselines\3b\final_l3_mix.pt
+..E................................
+PASS: frozen validation SHA256 53bd2ef52e4c723076e10644a8799e7283ee81f7b1beed196edc44581e88d6db
+
+PASS: frozen validation SHA256 53bd2ef52e4c723076e10644a8799e7283ee81f7b1beed196edc44581e88d6db
+.............................................E.
+======================================================================
+ERROR: test_full_vocabulary_loss_is_independent_of_microbatch_and_restores_state (test_evaluate_loss.ValidationContractTests.test_full_vocabulary_loss_is_independent_of_microbatch_and_restores_state)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\shutil.py", line 620, in _rmtree_unsafe
+    os.unlink(fullname)
+PermissionError: [WinError 32] Процесс не может получить доступ к файлу, так как этот файл занят другим процессом: 'C:\\Users\\029F~1\\AppData\\Local\\Temp\\tmpvscksx81\\val.bin'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\tempfile.py", line 878, in onerror
+    _os.unlink(path)
+PermissionError: [WinError 32] Процесс не может получить доступ к файлу, так как этот файл занят другим процессом: 'C:\\Users\\029F~1\\AppData\\Local\\Temp\\tmpvscksx81\\val.bin'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\Данияр\Desktop\Project FDS\miniple-challenge-main\tests\test_evaluate_loss.py", line 29, in test_full_vocabulary_loss_is_independent_of_microbatch_and_restores_state
+    with tempfile.TemporaryDirectory() as directory:
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\tempfile.py", line 904, in __exit__
+    self.cleanup()
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\tempfile.py", line 908, in cleanup
+    self._rmtree(self.name, ignore_errors=self._ignore_cleanup_errors)
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\tempfile.py", line 890, in _rmtree
+    _shutil.rmtree(name, onerror=onerror)
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\shutil.py", line 759, in rmtree
+    return _rmtree_unsafe(path, onerror)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\shutil.py", line 622, in _rmtree_unsafe
+    onerror(os.unlink, fullname, sys.exc_info())
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\tempfile.py", line 881, in onerror
+    cls._rmtree(path, ignore_errors=ignore_errors)
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\tempfile.py", line 890, in _rmtree
+    _shutil.rmtree(name, onerror=onerror)
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\shutil.py", line 759, in rmtree
+    return _rmtree_unsafe(path, onerror)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\shutil.py", line 603, in _rmtree_unsafe
+    onerror(os.scandir, path, sys.exc_info())
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\shutil.py", line 600, in _rmtree_unsafe
+    with os.scandir(path) as scandir_it:
+         ^^^^^^^^^^^^^^^^
+NotADirectoryError: [WinError 267] Неверно задано имя папки: 'C:\\Users\\029F~1\\AppData\\Local\\Temp\\tmpvscksx81\\val.bin'
+
+======================================================================
+ERROR: test_paths_and_record_checks_apply_even_to_unselected_entries (test_verify_artifacts.ArtifactVerificationTests.test_paths_and_record_checks_apply_even_to_unselected_entries)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\Данияр\Desktop\Project FDS\miniple-challenge-main\tests\test_verify_artifacts.py", line 78, in test_paths_and_record_checks_apply_even_to_unselected_entries
+    (base / "escape.bin").symlink_to(outside)
+  File "C:\Users\Данияр\AppData\Local\Programs\Python\Python311\Lib\pathlib.py", line 1198, in symlink_to
+    os.symlink(target, self, target_is_directory)
+OSError: [WinError 1314] Клиент не обладает требуемыми правами: 'C:\\Users\\029F~1\\AppData\\Local\\Temp\\tmpqu5ie2tf\\outside.bin' -> 'C:\\Users\\029F~1\\AppData\\Local\\Temp\\tmpqu5ie2tf\\assets\\escape.bin'
+
+----------------------------------------------------------------------
+Ran 86 tests in 36.341s
+
+FAILED (errors=2)
+Prepared data and frozen validation/tokenizer verified: C:\Users\029F~1\AppData\Local\Temp\tmpe55qos6s
+exit=1

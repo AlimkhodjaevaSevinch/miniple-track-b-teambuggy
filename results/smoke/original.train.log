@@ -1,0 +1,28 @@
+device: cpu; autocast dtype: torch.float32
+trainable parameters: 146,496,016 (146.496M)
+position encoding: local=RoPE; global=NoPE
+attention layout: GGLLLGLLLGLLLGLLLG
+attention windows: local=256; global/context=64
+learned attention sinks: 144 (one logit per head)
+optimizer muon: 87,736,320 parameters; peak_lr=0.0008; decay=0.1
+optimizer adamw: 58,759,696 parameters; peak_lr=0.0006; decay=0.0
+effective tokens/update: 512
+stable LR: 3 steps (1,536 predicted tokens; requested 1,536)
+data mix starts: step 1 after 512 tokens
+decay:   2 steps (1,024 predicted tokens; requested 1,024)
+total:   5 steps (2,560 predicted tokens)
+warmup:  1 steps (512 predicted tokens; requested 512) -> peak LR 6.00e-04
+uniform-prediction NLL baseline: log(V)=10.3972
+sampled softmax (PR #360 schedule): step 0: P=10,240, step 3: full
+validation loss remains full-vocabulary cross entropy
+step      1/5 | stable-L2          | tokens     0.0M | loss 9.4142 | lr 6.00e-04 | grad 5.74 | softmax P=10,240 | 27 tok/s
+saved data-mixture branch checkpoint: C:\Users\Данияр\AppData\Local\Temp\claude\9519414f725d5b3e\3bc7f7c7-a388-4eb7-9378-fce82ebf503b\scratchpad\smoke\original\mix_start.pt
+step      2/5 | stable-l3_mix_75   | tokens     0.0M | loss 9.3338 | lr 6.00e-04 | grad 6.65 | softmax P=10,240 | 23 tok/s
+  validation L2 loss: 10.4619 | ppl 34958.46
+step      3/5 | stable-l3_mix_75   | tokens     0.0M | loss 9.1632 | lr 6.00e-04 | grad 5.23 | softmax P=10,240 | 23 tok/s
+saved common stage-1 branch checkpoint: C:\Users\Данияр\AppData\Local\Temp\claude\9519414f725d5b3e\3bc7f7c7-a388-4eb7-9378-fce82ebf503b\scratchpad\smoke\original\stage1_end.pt
+step      4/5 | decay-l3_mix_50    | tokens     0.0M | loss 10.1540 | lr 6.00e-04 | grad 4.81 | softmax full | 25 tok/s
+  validation L2 loss: 10.4069 | ppl 33088.76
+step      5/5 | decay-l3_mix_50    | tokens     0.0M | loss 10.3453 | lr 0.00e+00 | grad 4.86 | softmax full | 22 tok/s
+  validation L2 loss: 10.4069 | ppl 33088.76
+saved C:\Users\Данияр\AppData\Local\Temp\claude\9519414f725d5b3e\3bc7f7c7-a388-4eb7-9378-fce82ebf503b\scratchpad\smoke\original\final_l3_mix.pt

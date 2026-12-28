@@ -1,0 +1,30 @@
+device: cpu; autocast dtype: torch.float32
+trainable parameters: 154,925,648 (154.926M)
+position encoding: local=RoPE; global=NoPE
+attention layout: GGLLLGLLLGLLLGLLLG
+attention windows: local=256; global/context=64
+learned attention sinks: 144 (one logit per head)
+n-gram feature: bigram; buckets=131,072; dim=64; parameters=8,429,632
+optimizer muon: 87,777,280 parameters; peak_lr=0.0008; decay=0.1
+optimizer adamw: 67,148,368 parameters; peak_lr=0.0006; decay=0.0
+effective tokens/update: 512
+data stage 1: 3 steps (1,536 predicted tokens; requested 1,536)
+data mix starts: step 1 after 512 tokens
+data 50/25/25: 2 steps (1,024 predicted tokens; requested 1,024)
+total:   5 steps (2,560 predicted tokens)
+warmup:  1 steps (512 predicted tokens; requested 512) -> peak LR 6.00e-04
+training plan: LR cooldown from step 2, stop after step 4 (2,048 predicted tokens)
+target: save target_reached.pt at the first scheduled validation <= 100.0
+uniform-prediction NLL baseline: log(V)=10.3972
+sampled softmax (PR #360 schedule): step 0: P=10,240, step 2: full
+validation loss remains full-vocabulary cross entropy
+step      1/4 | stable-L2          | tokens     0.0M | loss 9.4142 | lr 6.00e-04 | grad 5.76 | softmax P=10,240 | 31 tok/s
+saved data-mixture branch checkpoint: C:\Users\Данияр\AppData\Local\Temp\claude\9519414f725d5b3e\3bc7f7c7-a388-4eb7-9378-fce82ebf503b\scratchpad\smoke\candidate\mix_start.pt
+step      2/4 | stable-l3_mix_75   | tokens     0.0M | loss 9.3339 | lr 6.00e-04 | grad 6.67 | softmax P=10,240 | 25 tok/s
+  validation L2 loss: 10.4622 | ppl 34968.04
+TARGET REACHED at step 2: saved C:\Users\Данияр\AppData\Local\Temp\claude\9519414f725d5b3e\3bc7f7c7-a388-4eb7-9378-fce82ebf503b\scratchpad\smoke\candidate\target_reached.pt
+saved common stage-1 branch checkpoint: C:\Users\Данияр\AppData\Local\Temp\claude\9519414f725d5b3e\3bc7f7c7-a388-4eb7-9378-fce82ebf503b\scratchpad\smoke\candidate\stage1_end.pt
+step      3/4 | decay-l3_mix_75    | tokens     0.0M | loss 10.3261 | lr 6.00e-04 | grad 5.24 | softmax full | 17 tok/s
+step      4/4 | decay-l3_mix_50    | tokens     0.0M | loss 10.1528 | lr 0.00e+00 | grad 4.82 | softmax full | 29 tok/s
+  validation L2 loss: 10.4413 | ppl 34245.65
+saved C:\Users\Данияр\AppData\Local\Temp\claude\9519414f725d5b3e\3bc7f7c7-a388-4eb7-9378-fce82ebf503b\scratchpad\smoke\candidate\final_l3_mix.pt

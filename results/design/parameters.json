@@ -1,0 +1,73 @@
+{
+  "band": [
+    131846415,
+    161145617
+  ],
+  "arms": {
+    "control": {
+      "ngram_mode": "off",
+      "total": 146496016,
+      "trainable": 146496016,
+      "deployed": 146496016,
+      "auxiliary_heads": 0,
+      "active_per_token": 108748432,
+      "ngram_tensors": {},
+      "ngram_total": 0,
+      "addressable_table_rows": null,
+      "addressable_table_parameters": null,
+      "change_vs_control": 0,
+      "change_vs_control_percent": 0.0
+    },
+    "candidate": {
+      "ngram_mode": "bigram",
+      "total": 154925648,
+      "trainable": 154925648,
+      "deployed": 154925648,
+      "auxiliary_heads": 0,
+      "active_per_token": 108789520,
+      "ngram_tensors": {
+        "ngram.table.weight": 8388608,
+        "ngram.norm.weight": 64,
+        "ngram.proj.weight": 40960
+      },
+      "ngram_total": 8429632,
+      "addressable_table_rows": 131072,
+      "addressable_table_parameters": 8388608,
+      "change_vs_control": 8429632,
+      "change_vs_control_percent": 5.7541714991075255
+    },
+    "ablation": {
+      "ngram_mode": "off",
+      "total": 146496016,
+      "trainable": 146496016,
+      "deployed": 146496016,
+      "auxiliary_heads": 0,
+      "active_per_token": 108748432,
+      "ngram_tensors": {},
+      "ngram_total": 0,
+      "addressable_table_rows": null,
+      "addressable_table_parameters": null,
+      "change_vs_control": 0,
+      "change_vs_control_percent": 0.0
+    },
+    "ablation_unigram": {
+      "ngram_mode": "unigram",
+      "total": 154925648,
+      "trainable": 154925648,
+      "deployed": 154925648,
+      "auxiliary_heads": 0,
+      "active_per_token": 108789520,
+      "ngram_tensors": {
+        "ngram.table.weight": 8388608,
+        "ngram.norm.weight": 64,
+        "ngram.proj.weight": 40960
+      },
+      "ngram_total": 8429632,
+      "addressable_table_rows": 32768,
+      "addressable_table_parameters": 2097152,
+      "change_vs_control": 8429632,
+      "change_vs_control_percent": 5.7541714991075255
+    }
+  },
+  "estimated_extra_gib_fp32_table_state": 0.125
+}

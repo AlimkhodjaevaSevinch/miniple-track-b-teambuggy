@@ -1,0 +1,56 @@
+{
+  "reference": {
+    "updates": 18310,
+    "tokens": 2999910400,
+    "warmup_updates": 62,
+    "cooldown_start_update": 12817,
+    "cooldown_start_tokens": 2099937280,
+    "cooldown_updates": 5493,
+    "cooldown_fraction": 0.3,
+    "data_mix_start_update": 9155,
+    "data_50_25_25_start_update": 12817,
+    "tokens_in_50_25_25_mixture": 899973120,
+    "sampled_softmax": [
+      {
+        "from_update": 0,
+        "candidates": 10240
+      },
+      {
+        "from_update": 10437,
+        "candidates": 14336
+      },
+      {
+        "from_update": 12817,
+        "candidates": 32768
+      }
+    ],
+    "scheduled_evaluations": 74
+  },
+  "short": {
+    "updates": 16500,
+    "tokens": 2703360000,
+    "warmup_updates": 62,
+    "cooldown_start_update": 11550,
+    "cooldown_start_tokens": 1892352000,
+    "cooldown_updates": 4950,
+    "cooldown_fraction": 0.3,
+    "data_mix_start_update": 9155,
+    "data_50_25_25_start_update": 12817,
+    "tokens_in_50_25_25_mixture": 603422720,
+    "sampled_softmax": [
+      {
+        "from_update": 0,
+        "candidates": 10240
+      },
+      {
+        "from_update": 9405,
+        "candidates": 14336
+      },
+      {
+        "from_update": 11550,
+        "candidates": 32768
+      }
+    ],
+    "scheduled_evaluations": 66
+  }
+}
