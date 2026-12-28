@@ -1,0 +1,3473 @@
+diff --git a/experiments/track_b/analyze.py b/experiments/track_b/analyze.py
+new file mode 100644
+index 0000000..f59656b
+--- /dev/null
++++ b/experiments/track_b/analyze.py
+@@ -0,0 +1,367 @@
++"""Apply the pre-registered Track B comparison: tokens to the target loss.
++
++    python experiments/track_b/analyze.py \
++        --control runs/track_b/control_seed1337 \
++        --candidate runs/track_b/candidate_seed1337 \
++        --ablation runs/track_b/ablation_seed1337 --out results/track_b
++
++Optionally add ``--ablation-unigram``. Pass several directories per arm for
++several seeds. A run's score is the number of predicted tokens consumed (replays
++included) at its first scheduled validation with CE <= 3.0081611946225166. The
++script refuses to compare runs that differ in data, data schedule, optimizer
++settings or evaluation grid, and never interpolates between evaluations.
++
++``--pilot`` is for scaled-down runs: the target becomes the same-seed control's
++final CE, the 3B protocol checks are waived, and every output is labelled a pilot.
++"""
++from __future__ import annotations
++
++import argparse
++import csv
++import json
++import math
++from pathlib import Path
++import sys
++
++HERE = Path(__file__).resolve().parent
++ROOT = HERE.parents[1]
++sys.path.insert(0, str(HERE))
++from runlog import (ARMS, REFERENCE_TOKENS, SHORT_DECAY_START_TOKENS,  # noqa: E402
++                    SHORT_TRAIN_TOKENS, TARGET_CE, Run)
++
++REQUIRED_ARMS = ("control", "candidate", "ablation")
++PARAMETER_BAND = (131_846_415, 161_145_617)
++DATA_KEYS = ("data_fingerprint", "micro_batch", "grad_accum", "seq_len", "tokens_per_step",
++             "stage1_steps", "decay_steps", "mix_start_steps", "total_steps", "warmup_steps",
++             "lr", "sampled_softmax", "full_softmax_at_decay", "data_mix_patterns", "dtype")
++ARGUMENT_KEYS = ("lr", "muon_lr", "muon_momentum", "muon_ns_steps", "weight_decay", "beta1",
++                 "beta2", "grad_clip", "eval_interval", "eval_sequences", "attn",
++                 "loss_backend", "compile", "compile_mode")
++COLORS = {"control": "#2a78d6", "candidate": "#eb6834", "ablation": "#1baf7a",
++          "ablation_unigram": "#eda100"}
++LABELS = {"control": "control (no feature, 3B plan)", "candidate": "candidate (bigram, short plan)",
++          "ablation": "ablation (no feature, short plan)",
++          "ablation_unigram": "extra ablation (unigram, short plan)"}
++INK, MUTED, GRID, SURFACE, AXIS = "#0b0b0b", "#898781", "#e1e0d9", "#fcfcfb", "#c3c2b7"
++
++
++def check_comparable(runs: dict[str, list[Run]], pilot: bool) -> list[str]:
++    problems = []
++    reference = runs["control"][0]
++    seeds = {arm: sorted(run.seed for run in group) for arm, group in runs.items()}
++    if len({tuple(value) for value in seeds.values()}) != 1:
++        problems.append(f"arms use different seeds: {seeds}")
++    short_plans = set()
++    for arm, group in runs.items():
++        mode, short = ARMS[arm]
++        if len(set(seeds[arm])) != len(seeds[arm]):
++            problems.append(f"{arm}: the same seed appears twice")
++        for run in group:
++            name = f"{arm} ({run.path.name})"
++            if run.mode != mode:
++                problems.append(f"{name}: ngram_mode={run.mode}, expected {mode}")
++            for key in DATA_KEYS:
++                if run.schedule.get(key) != reference.schedule.get(key):
++                    problems.append(f"{name}: data schedule differs in {key}")
++            for key in ARGUMENT_KEYS:
++                if run.args.get(key) != reference.args.get(key):
++                    problems.append(f"{name}: argument differs: {key}")
++            if not pilot and run.args.get("target_loss") != TARGET_CE:
++                problems.append(f"{name}: target save policy differs (target_loss="
++                                f"{run.args.get('target_loss')})")
++            if short:
++                short_plans.add((run.train_steps, run.decay_start_step))
++                if run.train_steps >= run.schedule["total_steps"]:
++                    problems.append(f"{name}: expected a plan shorter than the data schedule")
++            elif (run.train_steps, run.decay_start_step) != (
++                    run.schedule["total_steps"], run.schedule["stage1_steps"]):
++                problems.append(f"{name}: the control must follow the reference LR plan")
++            target = target_for(runs, run, pilot)
++            if not run.observations:
++                problems.append(f"{name}: no validation yet")
++            elif not run.complete and (target is None or run.crossing(target) is None):
++                problems.append(f"{name}: unfinished (step {run.step}/{run.train_steps}) and "
++                                "the target is not crossed, so 'not reached' cannot be claimed")
++            if pilot:
++                continue
++            if run.args.get("eval_sequences") != 128 or run.schedule.get("seq_len") != 2048 \
++                    or run.args.get("eval_interval") != 250:
++                problems.append(f"{name}: validation protocol is not 128 x 2048 every 250 updates")
++            tps = run.tokens_per_step
++            expected = ((SHORT_TRAIN_TOKENS, SHORT_DECAY_START_TOKENS) if short
++                        else (REFERENCE_TOKENS, None))
++            if run.train_steps * tps != expected[0]:
++                problems.append(f"{name}: planned tokens {run.train_steps * tps:,} differ from the "
++                                f"pre-registered {expected[0]:,}")
++            if expected[1] is not None and run.decay_start_step * tps != expected[1]:
++                problems.append(f"{name}: cooldown start differs from the pre-registered plan")
++            if not PARAMETER_BAND[0] <= (run.parameters or 0) <= PARAMETER_BAND[1]:
++                problems.append(f"{name}: parameters {run.parameters} outside the band")
++    if len(short_plans) > 1:
++        problems.append(f"short-plan arms use different plans: {sorted(short_plans)}")
++    if {r.parameters for r in runs["ablation"]} != {r.parameters for r in runs["control"]}:
++        problems.append("the ablation must have the control's parameter count")
++    if "ablation_unigram" in runs and (
++            {r.parameters for r in runs["ablation_unigram"]}
++            != {r.parameters for r in runs["candidate"]}):
++        problems.append("the unigram ablation must have the candidate's parameter count")
++    return problems
++
++
++def target_for(runs: dict[str, list[Run]], run: Run, pilot: bool) -> float | None:
++    """The fixed course target, or the same-seed control's final CE in a pilot."""
++    if not pilot:
++        return TARGET_CE
++    control = next((r for r in runs["control"] if r.seed == run.seed), None)
++    final = control.final() if control else None
++    return None if final is None else final["loss"]
++
++
++def decide(candidate: int | None, control: int | None, ablation: int | None,
++           cap: int) -> tuple[str, str]:
++    """The decision table fixed before any result. Arguments are tokens to target."""
++    if candidate is None:
++        return ("not_reached", "The candidate never met the target at a scheduled validation: "
++                "the hypothesis is not supported.")
++    if candidate >= cap or (control is not None and candidate >= control):
++        return ("reached_not_earlier", "The candidate met the target, but not with fewer tokens "
++                "than the control and the 3B cap: the hypothesis is not supported.")
++    if ablation is not None and ablation <= candidate:
++        return ("earlier_without_the_feature", "The candidate is earlier than the control, but the "
++                "same short plan without the feature met the target at least as early: the "
++                "gain is not shown to come from the feature.")
++    return ("supported", "The candidate met the target with fewer tokens than the control, and "
++            "the same short plan without the feature did not get there as early.")
++
++
++def style(axis, title: str, ylabel: str) -> None:
++    axis.set_facecolor(SURFACE)
++    axis.set_title(title, color=INK, fontsize=10, loc="left")
++    axis.set_ylabel(ylabel, color=MUTED, fontsize=9)
++    axis.grid(color=GRID, linewidth=0.8)
++    axis.tick_params(colors=MUTED, labelsize=8)
++    for side in ("top", "right"):
++        axis.spines[side].set_visible(False)
++    for side in ("left", "bottom"):
++        axis.spines[side].set_color(AXIS)
++
++
++def plot(runs: dict[str, list[Run]], out: Path, pilot: bool) -> None:
++    import matplotlib
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++
++    reference = runs["control"][0]
++    scale, unit = (1e6, "millions") if pilot else (1e9, "billions")
++    tag = "PILOT (scaled-down model, not a Track B result)" if pilot else "Track B"
++    tps = reference.tokens_per_step
++    total = reference.train_steps * tps / scale
++
++    figure, axes = plt.subplots(1, 2, figsize=(12.5, 4.8), layout="constrained")
++    figure.set_facecolor(SURFACE)
++    for axis, title, start in ((axes[0], "All evaluations", 0.0),
++                               (axes[1], "Late training and the target", 0.6 * total)):
++        visible = []
++        for arm, group in runs.items():
++            for position, run in enumerate(group):
++                points = sorted(run.validation.values(), key=lambda r: r["step"])
++                x = [(r["step"] * tps) / scale for r in points]
++                y = [r["loss"] for r in points]
++                axis.plot(x, y, color=COLORS[arm], linewidth=2,
++                          label=LABELS[arm] if position == 0 else None)
++                visible += [value for token, value in zip(x, y) if token >= start]
++                target = target_for(runs, run, pilot)
++                crossing = None if target is None else run.crossing(target)
++                if crossing:
++                    axis.plot(crossing["schedule_tokens"] / scale, crossing["loss"], "o",
++                              markersize=8, color=COLORS[arm], markeredgecolor=SURFACE,
++                              markeredgewidth=2, zorder=5)
++        targets = {target_for(runs, run, pilot) for run in runs["control"]} - {None}
++        for target in targets:
++            axis.axhline(target, color=INK, linewidth=1, linestyle="--",
++                         label="target (control's final CE)" if pilot else f"target {TARGET_CE:.6f}")
++            visible.append(target)
++        style(axis, title, "Full-vocabulary next-token CE (nats)")
++        axis.set_xlabel(f"Scheduled training tokens ({unit})", color=MUTED, fontsize=9)
++        if start:
++            axis.set_xlim(start, total * 1.01)
++            pad = 0.05 * (max(visible) - min(visible) or 1)
++            axis.set_ylim(min(visible) - pad, max(visible) + pad)
++        marks = [(reference.decay_start_step, "control cooldown"),
++                 (runs["candidate"][0].decay_start_step, "short-plan cooldown")]
++        if not pilot:
++            marks += [(reference.schedule["mix_start_steps"], "data mix"),
++                      (reference.schedule["stage1_steps"] + 1e-9, "data 50/25/25")]
++        for step, label in marks:
++            position = step * tps / scale
++            axis.axvline(position, color=AXIS, linewidth=1, linestyle=":")
++            if position >= start:
++                axis.text(position, 0.98, f" {label}", rotation=90, va="top", fontsize=7,
++                          color=MUTED, transform=axis.get_xaxis_transform())
++    axes[0].legend(fontsize=8, frameon=False, labelcolor=INK)
++    figure.suptitle(f"{tag}: validation loss versus tokens (dots = first target crossing)",
++                    color=INK, fontsize=11)
++    figure.savefig(out / "validation_ce.png", dpi=160)
++    plt.close(figure)
++
++    # Candidate and ablation share one LR plan, so equal-token differences are fair.
++    figure, axis = plt.subplots(figsize=(9, 4.2), layout="constrained")
++    figure.set_facecolor(SURFACE)
++    by_seed = {run.seed: run for run in runs["ablation"]}
++    axis.axhline(0, color=COLORS["ablation"], linewidth=1.5, label=LABELS["ablation"])
++    for arm in ("candidate", "ablation_unigram"):
++        for position, run in enumerate(runs.get(arm, [])):
++            base = by_seed[run.seed]
++            steps = sorted(set(run.validation) & set(base.validation))
++            x = [s * tps / scale for s in steps]
++            y = [run.validation[s]["loss"] - base.validation[s]["loss"] for s in steps]
++            axis.plot(x, y, color=COLORS[arm], linewidth=2,
++                      label=f"{arm.replace('_', ' ')} − ablation" if position == 0 else None)
++            axis.annotate(f"{y[-1]:+.4f}", (x[-1], y[-1]), xytext=(5, 0),
++                          textcoords="offset points", va="center", fontsize=8, color=INK)
++    style(axis, f"{tag}: CE difference at equal tokens, same LR plan (below zero is better)",
++          "Δ CE (nats)")
++    axis.set_xlabel(f"Scheduled training tokens ({unit})", color=MUTED, fontsize=9)
++    axis.margins(x=0.1)
++    axis.legend(fontsize=8, frameon=False, labelcolor=INK)
++    figure.savefig(out / "ce_difference.png", dpi=160)
++    plt.close(figure)
++
++
++def row_for(arm: str, run: Run, target: float) -> dict:
++    crossing = run.crossing(target)
++    best, final = run.best(), run.final()
++    preceding = crossing["preceding"] if crossing else None
++    return {
++        "arm": arm, "seed": run.seed, "parameters": run.parameters,
++        "planned_tokens": run.planned_tokens,
++        "cooldown_start_tokens": run.decay_start_step * run.tokens_per_step,
++        "target": target, "target_reached": crossing is not None,
++        "tokens_to_target": crossing["consumed_tokens"] if crossing else None,
++        "step_at_target": crossing["step"] if crossing else None,
++        "ce_at_target": crossing["loss"] if crossing else None,
++        "hours_to_target": crossing["seconds"] / 3600 if crossing else None,
++        "preceding_tokens": preceding["consumed_tokens"] if preceding else None,
++        "preceding_ce": preceding["loss"] if preceding else None,
++        "best_ce": best["loss"], "best_ce_tokens": best["consumed_tokens"],
++        "final_ce": final["loss"] if final else None,
++        "consumed_tokens": run.consumed_tokens, "replayed_tokens": run.replayed_tokens,
++        "complete": run.complete, "wall_hours": run.seconds / 3600,
++        "median_tokens_per_second": run.tokens_per_second(),
++        "peak_allocated_gib": run.peak_gib(),
++        "peak_reserved_gib": run.peak_gib("peak_reserved_gib"),
++        "run_directory": run.path.name,
++    }
++
++
++def main(argv: list[str] | None = None) -> dict:
++    parser = argparse.ArgumentParser(description=__doc__,
++                                     formatter_class=argparse.RawDescriptionHelpFormatter)
++    for arm in ARMS:
++        parser.add_argument(f"--{arm.replace('_', '-')}", type=Path, nargs="+",
++                            required=arm in REQUIRED_ARMS)
++    parser.add_argument("--out", type=Path, required=True)
++    parser.add_argument("--pilot", action="store_true")
++    args = parser.parse_args(argv)
++    runs = {arm: sorted((Run(path) for path in getattr(args, arm)), key=lambda run: run.seed)
++            for arm in ARMS if getattr(args, arm)}
++    problems = check_comparable(runs, args.pilot)
++    if problems:
++        print("The runs are not comparable:\n  - " + "\n  - ".join(problems), file=sys.stderr)
++        sys.exit(1)
++    args.out.mkdir(parents=True, exist_ok=True)
++
++    rows = [row_for(arm, run, target_for(runs, run, args.pilot))
++            for arm, group in runs.items() for run in group]
++    by_key = {(row["arm"], row["seed"]): row for row in rows}
++    verdicts = []
++    for run in runs["control"]:
++        control, candidate, ablation = (by_key[(arm, run.seed)] for arm in REQUIRED_ARMS)
++        # A scaled-down control defines the pilot cap; the course cap is 3B.
++        cap = control["planned_tokens"] if args.pilot else REFERENCE_TOKENS
++        control_tokens = control["tokens_to_target"]
++        verdict, explanation = decide(candidate["tokens_to_target"], control_tokens,
++                                      ablation["tokens_to_target"], cap)
++        grid = int(run.args.get("eval_interval", 250)) * run.tokens_per_step
++        saved = None
++        if candidate["tokens_to_target"] is not None:
++            saved = (control_tokens if control_tokens is not None else cap) \
++                - candidate["tokens_to_target"]
++        verdicts.append({"seed": run.seed, "verdict": verdict, "explanation": explanation,
++                         "tokens_saved_vs_control_or_cap": saved,
++                         "evaluation_grid_tokens": grid})
++    names = {v["verdict"] for v in verdicts}
++    overall = verdicts[0]["verdict"] if len(names) == 1 else "mixed_across_seeds"
++    strength = ("preliminary: a single seed" if len(verdicts) == 1
++                else f"{len(verdicts)} seeds; see each seed")
++    summary = {"kind": "pilot" if args.pilot else "track_b", "overall_verdict": overall,
++               "strength": strength, "verdicts": verdicts, "runs": rows}
++    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
++
++    with (args.out / "validation_curves.csv").open("w", newline="", encoding="utf-8") as stream:
++        writer = csv.writer(stream)
++        writer.writerow(["arm", "seed", "step", "scheduled_tokens", "consumed_tokens",
++                         "validation_ce"])
++        for arm, group in runs.items():
++            for run in group:
++                for point in run.observations:
++                    writer.writerow([arm, run.seed, point["step"], point["schedule_tokens"],
++                                     point["consumed_tokens"], point["loss"]])
++
++    def number(value, pattern="{:,}"):
++        return "—" if value is None else pattern.format(value)
++
++    title = ("PILOT results — scaled-down model on CPU, NOT a Track B result"
++             if args.pilot else "Track B results")
++    target_text = ("the same-seed control's final CE (pilot analogue)" if args.pilot
++                   else f"CE ≤ {TARGET_CE}")
++    lines = [f"# {title}", "", f"Target: {target_text}.", "", "## Tokens to target", "",
++             "| Arm | Seed | Parameters | Planned tokens | Reached? | Tokens to target | "
++             "CE there | Preceding evaluation (tokens / CE) | Best CE | Final CE |",
++             "|---|---:|---:|---:|---|---:|---:|---|---:|---:|"]
++    for r in rows:
++        previous = ("—" if r["preceding_ce"] is None
++                    else f"{r['preceding_tokens']:,} / {r['preceding_ce']:.6f}")
++        lines.append(
++            f"| {r['arm']} | {r['seed']} | {r['parameters']:,} | {r['planned_tokens']:,} | "
++            f"{'yes' if r['target_reached'] else 'NOT REACHED'} | "
++            f"{number(r['tokens_to_target'])} | {number(r['ce_at_target'], '{:.6f}')} | "
++            f"{previous} | {r['best_ce']:.6f} | {number(r['final_ce'], '{:.6f}')} |")
++    lines += ["", "## Cost", "",
++              "| Arm | Seed | Consumed tokens | Replayed | Hours to target | Total training hours | "
++              "tok/s (median) | Peak GiB |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
++    for r in rows:
++        lines.append(
++            f"| {r['arm']} | {r['seed']} | {r['consumed_tokens']:,} | {r['replayed_tokens']:,} | "
++            f"{number(r['hours_to_target'], '{:.2f}')} | {r['wall_hours']:.2f} | "
++            f"{number(r['median_tokens_per_second'], '{:,.0f}')} | "
++            f"{number(r['peak_allocated_gib'], '{:.2f}')} |")
++    lines += ["", "## Verdict", ""]
++    for v in verdicts:
++        saved = ("" if v["tokens_saved_vs_control_or_cap"] is None else
++                 f" Tokens saved against the control (or the cap if the control did not reach "
++                 f"it): {v['tokens_saved_vs_control_or_cap']:,}; one evaluation interval is "
++                 f"{v['evaluation_grid_tokens']:,}.")
++        lines.append(f"- seed {v['seed']}: **{v['verdict']}**. {v['explanation']}{saved}")
++    lines += [f"- overall: **{overall}** ({strength}).", "",
++              "Scores use only scheduled evaluations (no interpolation) and count replayed "
++              "tokens. A saving of one evaluation interval is at the resolution limit of the "
++              "measurement."]
++    if not args.pilot:
++        lines.append("The historical target was set on different training slices; the fresh "
++                     "control is the matched comparison.")
++    (args.out / "results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
++    plot(runs, args.out, args.pilot)
++    sys.path.insert(0, str(ROOT))
++    from loss_plots import save_loss_plots  # per-run training objective by candidate count
++    for group in runs.values():
++        for run in group:
++            save_loss_plots(run.path)
++    print("\n".join(lines))
++    return summary
++
++
++if __name__ == "__main__":
++    if hasattr(sys.stdout, "reconfigure"):
++        sys.stdout.reconfigure(encoding="utf-8")
++    main()
+diff --git a/experiments/track_b/check_cached_generation.py b/experiments/track_b/check_cached_generation.py
+new file mode 100644
+index 0000000..945f889
+--- /dev/null
++++ b/experiments/track_b/check_cached_generation.py
+@@ -0,0 +1,67 @@
++"""GPU check: cached greedy decoding must agree with full recomputation.
++
++Run on the RTX 3090 before showing any generated sample from an n-gram model
++(it needs CUDA and FlashAttention, so it cannot run on a laptop CPU).
++
++    python experiments/track_b/check_cached_generation.py \
++        --checkpoint runs/track_b/candidate_seed1337/target_reached.pt
++"""
++from __future__ import annotations
++
++import argparse
++from pathlib import Path
++import sys
++
++import torch
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT))
++from inference import KVGenerator  # noqa: E402
++from model import MiniPLE, MiniPLEConfig  # noqa: E402
++from tokenizer_utils import load_fixed_nanochat_tokenizer  # noqa: E402
++
++PROMPT = "The most important discovery was"
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__,
++                                     formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--checkpoint", type=Path, required=True)
++    parser.add_argument("--new-tokens", type=int, default=32)
++    args = parser.parse_args()
++    if not torch.cuda.is_available():
++        parser.error("This check requires CUDA and FlashAttention")
++    state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
++    cfg = MiniPLEConfig.from_checkpoint(state["model_config"])
++    cfg.attn_backend = "flash"
++    cfg.gradient_checkpointing = False
++    model = MiniPLE(cfg)
++    model.load_state_dict(state["model"], strict=True)
++    del state
++    model.to(device="cuda", dtype=torch.bfloat16).eval()
++    tokenizer, _ = load_fixed_nanochat_tokenizer(ROOT / "baselines/validation")
++    prompt = [tokenizer.token_to_id("<|bos|>")] + tokenizer.encode(PROMPT).ids
++    ids = torch.tensor([prompt], device="cuda")
++    # A small prefill chunk exercises the chunk boundary as well as decoding.
++    generator = KVGenerator(model, 1, temperature=0, prefill_chunk_size=4,
++                            compile_decode=False, cuda_graph=False)
++    cached = generator.generate(ids, args.new_tokens)[0].tolist()
++    stream, agreement, gaps = ids, 0, []
++    with torch.inference_mode():
++        for index in range(args.new_tokens):
++            logits = model(stream, return_logits=True)["logits"][0, -1].float()
++            best = int(logits.argmax())
++            agreement += best == cached[index]
++            gaps.append(float(logits[best] - logits[cached[index]]))
++            # Teacher-force the cached token so one tie cannot cascade.
++            stream = torch.cat((stream, torch.tensor([[cached[index]]], device="cuda")), dim=1)
++    print(f"cached text: {tokenizer.decode(cached)!r}")
++    print(f"greedy agreement: {agreement}/{args.new_tokens}; largest logit gap: {max(gaps):.4f}")
++    # Kernel and precision differences allow only near-ties.
++    if max(gaps) > 0.25:
++        sys.exit("FAIL: cached decoding disagrees with full recomputation")
++    print("PASS")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/track_b/collect_env.py b/experiments/track_b/collect_env.py
+new file mode 100644
+index 0000000..0bc49a0
+--- /dev/null
++++ b/experiments/track_b/collect_env.py
+@@ -0,0 +1,72 @@
++"""Record hardware, software, code hashes and (optionally) data hashes for the report.
++
++    python experiments/track_b/collect_env.py --out runs/track_b/environment.json \
++        --data-dir data/ultrafineweb_3b
++"""
++from __future__ import annotations
++
++import argparse
++from datetime import datetime, timezone
++import hashlib
++from importlib import metadata
++import json
++import os
++from pathlib import Path
++import platform
++import shutil
++import subprocess
++
++ROOT = Path(__file__).resolve().parents[2]
++SOURCES = ("model.py", "train.py", "inference.py", "muon.py", "sampled_softmax.py",
++           "attention_sinks.py", "prepare_data.py", "scripts/train.sh",
++           "scripts/run_track_b.sh", "scripts/evaluate_loss.py", "scripts/evaluate.py")
++
++
++def sha256(path: Path) -> str:
++    digest = hashlib.sha256()
++    with path.open("rb") as stream:
++        for block in iter(lambda: stream.read(1 << 20), b""):
++            digest.update(block)
++    return digest.hexdigest()
++
++
++def command(*arguments: str) -> str | None:
++    if not shutil.which(arguments[0]):
++        return None
++    result = subprocess.run(arguments, capture_output=True, text=True, errors="replace")
++    return result.stdout.strip() if result.returncode == 0 else None
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__,
++                                     formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--out", type=Path, required=True)
++    parser.add_argument("--data-dir", type=Path, help="Hash every prepared data file")
++    args = parser.parse_args()
++    import torch
++
++    report = {
++        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
++        "platform": platform.platform(), "python": platform.python_version(),
++        "cpu_count": os.cpu_count(), "torch": torch.__version__,
++        "cuda": torch.version.cuda,
++        "gpu": command("nvidia-smi",
++                       "--query-gpu=name,uuid,driver_version,memory.total,power.limit",
++                       "--format=csv"),
++        "disk_free_gib": shutil.disk_usage(ROOT).free / 2**30,
++        "threads": {key: os.environ.get(key)
++                    for key in ("OMP_NUM_THREADS", "TORCHINDUCTOR_COMPILE_THREADS")},
++        "packages": sorted(f"{d.metadata['Name']}=={d.version}" for d in metadata.distributions()),
++        "source_sha256": {name: sha256(ROOT / name) for name in SOURCES if (ROOT / name).is_file()},
++    }
++    if args.data_dir:
++        report["data_dir"] = str(args.data_dir)
++        report["data_sha256"] = {path.name: sha256(path)
++                                 for path in sorted(args.data_dir.iterdir()) if path.is_file()}
++    args.out.parent.mkdir(parents=True, exist_ok=True)
++    args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
++    print(f"wrote {args.out}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/track_b/count_parameters.py b/experiments/track_b/count_parameters.py
+new file mode 100644
+index 0000000..aa57e3c
+--- /dev/null
++++ b/experiments/track_b/count_parameters.py
+@@ -0,0 +1,77 @@
++"""Parameter inventory of the Track B arms (no weights are allocated).
++
++    python experiments/track_b/count_parameters.py --out results/design/parameters.json
++
++"Active per token" counts every dense weight plus only the lookup rows one token
++reads. The tied token embedding is counted once and is fully active, because it is
++also the output projection.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++from pathlib import Path
++import sys
++
++import torch
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT))
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from model import MiniPLE, MiniPLEConfig, ngram_bucket_ids  # noqa: E402
++from runlog import ARMS  # noqa: E402
++from train import PARAMETER_BAND, check_parameter_band  # noqa: E402
++
++
++def inventory(mode: str) -> dict:
++    cfg = MiniPLEConfig(ngram_mode=mode)
++    with torch.device("meta"):
++        model = MiniPLE(cfg)
++    total = model.num_parameters()
++    check_parameter_band(total)
++    ple = model.ple_embedding.weight.numel()
++    active = total - ple + cfg.n_layers * cfg.ple_dim
++    ngram = {name: p.numel() for name, p in model.named_parameters() if name.startswith("ngram.")}
++    addressable = None
++    if mode != "off":
++        active -= ngram["ngram.table.weight"] - cfg.ngram_dim
++        if mode == "unigram":
++            every_token = torch.arange(cfg.vocab_size).reshape(1, -1)
++            ids = ngram_bucket_ids(every_token, None, cfg.vocab_size, cfg.ngram_buckets,
++                                   cfg.ngram_bos_id, "unigram")
++            addressable = int(torch.unique(ids).numel())
++        else:
++            addressable = cfg.ngram_buckets
++    return {"ngram_mode": mode, "total": total, "trainable": total, "deployed": total,
++            "auxiliary_heads": 0, "active_per_token": active, "ngram_tensors": ngram,
++            "ngram_total": sum(ngram.values()), "addressable_table_rows": addressable,
++            "addressable_table_parameters": (None if addressable is None
++                                             else addressable * cfg.ngram_dim)}
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__,
++                                     formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--out", type=Path)
++    args = parser.parse_args()
++    report = {"band": list(PARAMETER_BAND),
++              "arms": {arm: inventory(mode) for arm, (mode, _) in ARMS.items()}}
++    control = report["arms"]["control"]["total"]
++    for arm, row in report["arms"].items():
++        row["change_vs_control"] = row["total"] - control
++        row["change_vs_control_percent"] = 100 * (row["total"] - control) / control
++        print(f"{arm:16s} total={row['total']:,} ({row['change_vs_control_percent']:+.2f}%) "
++              f"active/token={row['active_per_token']:,} n-gram={row['ngram_total']:,} "
++              f"addressable rows={row['addressable_table_rows']}")
++    # FP32 weight, gradient and two AdamW moments for the table.
++    table = report["arms"]["candidate"]["ngram_tensors"]["ngram.table.weight"]
++    report["estimated_extra_gib_fp32_table_state"] = table * 4 * 4 / 2**30
++    print(f"estimated extra memory for the table state: "
++          f"{report['estimated_extra_gib_fp32_table_state']:.3f} GiB")
++    if args.out:
++        args.out.parent.mkdir(parents=True, exist_ok=True)
++        args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/track_b/make_subset.py b/experiments/track_b/make_subset.py
+new file mode 100644
+index 0000000..68107cd
+--- /dev/null
++++ b/experiments/track_b/make_subset.py
+@@ -0,0 +1,93 @@
++"""Cut a short-schedule copy out of a prepared corpus for the GPU pilot.
++
++Only file prefixes are copied; sources, revisions, tokenizer and the frozen
++validation are unchanged and the new metadata says where it came from. Never use
++the result for a reported score.
++
++    python experiments/track_b/make_subset.py --source data/ultrafineweb_3b \
++        --out data/track_b_gpu_pilot --mix-steps 20 --stage1-steps 40 --decay-steps 20
++"""
++from __future__ import annotations
++
++import argparse
++import json
++from pathlib import Path
++import shutil
++import sys
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT))
++from train import DecayMixtureLoader, load_metadata, validate_prepared_data  # noqa: E402
++
++FILES = {"l2": "decay_l2.bin", "qa": "decay_l3_qa.bin", "style": "decay_l3_style.bin"}
++
++
++def required_tokens(mix_steps: int, stage1_steps: int, decay_steps: int,
++                    micro_batch: int, seq_len: int, grad_accum: int) -> dict[str, int]:
++    """The same accounting as train.py, plus the final next-token label."""
++    if not 0 < mix_steps <= stage1_steps or decay_steps <= 0:
++        raise ValueError("Need 0 < mix-steps <= stage1-steps and a positive decay")
++    counts = dict.fromkeys(FILES, 0)
++    for steps, pattern in ((stage1_steps - mix_steps, DecayMixtureLoader.stable_pattern),
++                           (decay_steps, DecayMixtureLoader.cooldown_pattern)):
++        cycles, remainder = divmod(steps * grad_accum, len(pattern))
++        if remainder:
++            raise ValueError("Steps and accumulation must complete both data-mixture cycles")
++        for source in counts:
++            counts[source] += cycles * pattern.count(source)
++    required = {"stage1_l2.bin": mix_steps * micro_batch * seq_len * grad_accum + 1}
++    for source, count in counts.items():
++        required[FILES[source]] = count * micro_batch * seq_len + 1
++    return required
++
++
++def main(argv: list[str] | None = None) -> None:
++    parser = argparse.ArgumentParser(description=__doc__,
++                                     formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--source", type=Path, required=True)
++    parser.add_argument("--out", type=Path, required=True)
++    parser.add_argument("--mix-steps", type=int, default=20)
++    parser.add_argument("--stage1-steps", type=int, default=40)
++    parser.add_argument("--decay-steps", type=int, default=20)
++    parser.add_argument("--micro-batch", type=int, default=20)
++    parser.add_argument("--seq-len", type=int, default=2048)
++    parser.add_argument("--grad-accum", type=int, default=4)
++    args = parser.parse_args(argv)
++    meta = load_metadata(args.source)
++    validate_prepared_data(args.source, meta)
++    if (args.out / "metadata.json").exists():
++        parser.error(f"{args.out} already holds a corpus; choose a new directory")
++    required = required_tokens(args.mix_steps, args.stage1_steps, args.decay_steps,
++                               args.micro_batch, args.seq_len, args.grad_accum)
++    short = [name for name, count in required.items() if meta["files"][name] < count]
++    if short:
++        parser.error(f"Source files are too short: {', '.join(short)}")
++    args.out.mkdir(parents=True, exist_ok=True)
++    for name in ("tokenizer.json", "val_l2.bin"):
++        shutil.copy2(args.source / name, args.out / name)
++    for name, count in required.items():
++        with (args.source / name).open("rb") as source, (args.out / name).open("wb") as target:
++            remaining = count * 2
++            while remaining:
++                block = source.read(min(remaining, 1 << 24))
++                if not block:
++                    raise ValueError(f"{name} ended early")
++                target.write(block)
++                remaining -= len(block)
++    tokens_per_step = args.micro_batch * args.seq_len * args.grad_accum
++    meta.update(stage1_tokens=args.stage1_steps * tokens_per_step,
++                decay_tokens=args.decay_steps * tokens_per_step,
++                mix_start_tokens=args.mix_steps * tokens_per_step)
++    meta.pop("progressive_preparation", None)
++    meta["files"] = {"val_l2.bin": meta["files"]["val_l2.bin"], **required}
++    meta["derived_from"] = {"source": args.source.name,
++                            "method": "prefix truncation for a short pilot only"}
++    (args.out / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
++    validate_prepared_data(args.out, meta)
++    print(f"wrote {args.out}")
++    for key in ("mix_start_tokens", "stage1_tokens", "decay_tokens"):
++        print(f"  {key.upper()}={meta[key]}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/track_b/monitor.py b/experiments/track_b/monitor.py
+new file mode 100644
+index 0000000..57fd752
+--- /dev/null
++++ b/experiments/track_b/monitor.py
+@@ -0,0 +1,169 @@
++"""Watch training runs and keep a human-readable progress document up to date.
++
++    python experiments/track_b/monitor.py runs/track_b/control_seed1337 \
++        runs/track_b/candidate_seed1337 runs/track_b/ablation_seed1337 \
++        --out runs/track_b/PROGRESS.md --watch --interval 600
++
++``PROGRESS.md`` is rewritten with the current state; ``PROGRESS_history.md`` gains
++one line for every new validation point and for a target crossing. Read-only with
++respect to the runs.
++"""
++from __future__ import annotations
++
++import argparse
++from datetime import datetime
++import math
++import os
++from pathlib import Path
++import sys
++import time
++
++HERE = Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE))
++from runlog import TARGET_CE, Run  # noqa: E402
++
++STALE_SECONDS = 30 * 60
++
++
++def now() -> str:
++    return datetime.now().strftime("%Y-%m-%d %H:%M")
++
++
++def describe(run: Run, ablation: Run | None, target: float) -> tuple[list, list[str]]:
++    """Return one table row and the warnings for one run."""
++    warnings = []
++    status_file = run.path / "status"
++    status = status_file.read_text(encoding="utf-8").strip() if status_file.is_file() else "-"
++    if run.complete:
++        status = "complete"
++    elif status.startswith("failed"):
++        warnings.append(f"{run.path.name}: launcher reports `{status}`; read train.log")
++    elif time.time() - run.last_time > STALE_SECONDS:
++        minutes = (time.time() - run.last_time) / 60
++        warnings.append(f"{run.path.name}: no new record for {minutes:.0f} minutes")
++    ce = tokens = gap = versus = "-"
++    if run.validation:
++        step = max(run.validation)
++        latest = run.validation[step]
++        ce, tokens = f"{latest['loss']:.4f}", f"{latest['tokens'] / 1e9:.3f}B"
++        gap = f"{latest['loss'] - target:+.4f}"
++        # Only runs with the same LR plan are comparable at equal tokens.
++        if (ablation is not None and ablation.path != run.path and step in ablation.validation
++                and ablation.train_steps == run.train_steps):
++            if ablation.schedule.get("data_fingerprint") == run.schedule.get("data_fingerprint"):
++                versus = f"{latest['loss'] - ablation.validation[step]['loss']:+.4f}"
++            else:
++                warnings.append(f"{run.path.name}: data differs from the ablation")
++    crossing = run.crossing(target)
++    reached = "-"
++    if crossing:
++        reached = f"YES at {crossing['consumed_tokens']:,}"
++        checkpoint = run.path / "target_reached.pt"
++        if run.args.get("target_loss") is not None and not checkpoint.exists():
++            warnings.append(f"{run.path.name}: target crossed but {checkpoint.name} is missing here")
++    elif run.complete:
++        reached = "NOT REACHED"
++    if any(not math.isfinite(r["loss"]) for r in run.train.values()):
++        warnings.append(f"{run.path.name}: non-finite training loss")
++    speed = run.tokens_per_second(last=20)
++    remaining = (run.train_steps - run.step) * run.tokens_per_step
++    eta = "-" if run.complete or not speed else f"{remaining / speed / 3600:.1f} h"
++    train_loss = "-"
++    if run.train:
++        last = run.train[max(run.train)]
++        train_loss = f"{last['loss']:.4f} (P={last.get('candidate_max', 0):,})"
++    row = [run.path.name, run.mode, f"{run.planned_tokens / 1e9:.3f}B", status,
++           f"{run.step:,}/{run.train_steps:,} ({100 * run.step / run.train_steps:.1f}%)",
++           train_loss, ce, tokens, gap, reached, versus,
++           "-" if not speed else f"{speed:,.0f}", eta]
++    return row, warnings
++
++
++def snapshot(directories: list[Path], out: Path, seen: set[str], target: float) -> bool:
++    """Write the document once; return True when every run is complete."""
++    runs, waiting = [], []
++    for directory in directories:
++        try:
++            runs.append(Run(directory))
++        except (FileNotFoundError, ValueError) as exc:
++            waiting.append(f"{directory.name}: not started ({exc})")
++    # The ablation is the run without the feature that stops before the data schedule does.
++    ablations = {run.seed: run for run in runs
++                 if run.mode == "off" and run.train_steps < run.schedule["total_steps"]}
++    header = ["Run", "n-gram", "Plan", "Status", "Step", "Train loss", "Val CE", "At tokens",
++              "CE − target", "Target reached", "Δ ablation", "tok/s", "Training ETA"]
++    lines = ["# Training progress (Track B)", "", f"Updated: {now()}",
++             f"Target: validation CE ≤ {target}", "",
++             "| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
++    warnings, new_lines = [], []
++    for run in runs:
++        row, found = describe(run, ablations.get(run.seed), target)
++        lines.append("| " + " | ".join(row) + " |")
++        warnings += found
++        for step in sorted(run.validation):
++            key = f"{run.path.name} step {step}"
++            if key not in seen:
++                seen.add(key)
++                record = run.validation[step]
++                new_lines.append(f"- {now()} — {key}: tokens {record['tokens']:,}, "
++                                 f"validation CE {record['loss']:.6f}")
++        crossing = run.crossing(target)
++        key = f"{run.path.name} TARGET"
++        if crossing and key not in seen:
++            seen.add(key)
++            new_lines.append(f"- {now()} — {key}: first reached at step {crossing['step']}, "
++                             f"consumed tokens {crossing['consumed_tokens']:,}, "
++                             f"CE {crossing['loss']:.6f}")
++    lines += ["", "\"CE − target\" ≤ 0 at a scheduled evaluation means the target is met. "
++              "Δ ablation compares runs with the same LR plan (negative is better). The score is "
++              "the first crossing, not the final value. The ETA excludes validation and "
++              "checkpoint time."]
++    if waiting:
++        lines += ["", "## Waiting"] + [f"- {item}" for item in waiting]
++    lines += ["", "## Warnings"] + ([f"- {item}" for item in warnings] or ["- none"])
++    out.parent.mkdir(parents=True, exist_ok=True)
++    temporary = out.with_suffix(".tmp")
++    temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
++    os.replace(temporary, out)
++    if new_lines:
++        journal = out.with_name(out.stem + "_history.md")
++        if not journal.exists():
++            journal.write_text("# Validation history (one line per new point)\n\n", encoding="utf-8")
++        with journal.open("a", encoding="utf-8") as stream:
++            stream.write("\n".join(new_lines) + "\n")
++    return bool(runs) and not waiting and all(run.complete for run in runs)
++
++
++def previously_seen(out: Path) -> set[str]:
++    journal = out.with_name(out.stem + "_history.md")
++    if not journal.is_file():
++        return set()
++    seen = set()
++    for line in journal.read_text(encoding="utf-8").splitlines():
++        if " — " in line:
++            seen.add(line.split(" — ", 1)[1].split(": ", 1)[0])
++    return seen
++
++
++def main(argv: list[str] | None = None) -> None:
++    parser = argparse.ArgumentParser(description=__doc__,
++                                     formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("runs", type=Path, nargs="+")
++    parser.add_argument("--out", type=Path, default=Path("runs/PROGRESS.md"))
++    parser.add_argument("--target", type=float, default=TARGET_CE)
++    parser.add_argument("--watch", action="store_true")
++    parser.add_argument("--interval", type=float, default=600)
++    args = parser.parse_args(argv)
++    if args.interval <= 0:
++        parser.error("--interval must be positive")
++    seen = previously_seen(args.out)
++    while True:
++        finished = snapshot(args.runs, args.out, seen, args.target)
++        print(f"{now()} wrote {args.out}", flush=True)
++        if not args.watch or finished:
++            break
++        time.sleep(args.interval)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/track_b/mutation_check.py b/experiments/track_b/mutation_check.py
+new file mode 100644
+index 0000000..6d68cb5
+--- /dev/null
++++ b/experiments/track_b/mutation_check.py
+@@ -0,0 +1,114 @@
++"""Check that the tests can fail: plant one bug at a time in a throwaway copy.
++
++    python experiments/track_b/mutation_check.py
++"""
++from __future__ import annotations
++
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[2]
++MODEL, TRAIN, TOOLS, LAUNCH = ("tests.test_ngram", "tests.test_track_b_training",
++                               "tests.test_track_b_tools", "tests.test_track_b_launchers")
++# (description, file, original text, planted bug, test module that must fail)
++MUTANTS = [
++    ("future token leaks into the feature", "model.py",
++     "previous = torch.cat((first, input_ids[:, :-1]), dim=1)",
++     "previous = torch.cat((input_ids[:, 1:], first), dim=1)", MODEL),
++    ("unigram ablation sees the previous token", "model.py",
++     "    if mode == \"unigram\":\n        previous = torch.full_like(input_ids, none)\n"
++     "    elif mode == \"bigram\":", "    if mode in (\"bigram\", \"unigram\"):", MODEL),
++    ("context crosses a document boundary", "model.py",
++     "previous = previous.masked_fill(input_ids == bos_id, none)", "pass", MODEL),
++    ("projection not zero-initialized", "model.py", "nn.init.zeros_(self.proj.weight)",
++     "nn.init.normal_(self.proj.weight, std=0.02)", MODEL),
++    ("feature never added to the residual", "model.py",
++     "x = x + self._ngram_residual(input_ids, previous_tokens).to(x.dtype)", "pass", MODEL),
++    ("new modules consume the global RNG", "model.py",
++     "with torch.random.fork_rng(devices=[]):", "if True:", MODEL),
++    ("cached decoding forgets the previous token", "inference.py",
++     "self.previous.copy_(tokens[:, -1:])", "pass", MODEL),
++    ("LR cooldown ignores the short plan", "train.py",
++     "            train_steps,\n            lr_decay_start,\n            1.0,",
++     "            total_steps,\n            stage1_steps,\n            1.0,", TRAIN),
++    ("training ignores the short stop", "train.py",
++     "for step in range(start_step, train_steps):",
++     "for step in range(start_step, total_steps):", TRAIN),
++    ("full softmax not moved with the cooldown", "train.py",
++     "step, train_steps, vocab_size,\n                full_start_step=lr_decay_start",
++     "step, total_steps, vocab_size,\n                full_start_step=stage1_steps", TRAIN),
++    ("data mixture moves with the LR plan", "train.py",
++     "pattern = (DecayMixtureLoader.stable_pattern if step < stage1_steps",
++     "pattern = (DecayMixtureLoader.stable_pattern if step < lr_decay_start", TRAIN),
++    ("target saved again at later evaluations", "train.py",
++     "if (args.target_loss is not None and not target_saved",
++     "if (args.target_loss is not None", TRAIN),
++    ("strictly-below instead of at-or-below target", "train.py",
++     "and val_loss <= args.target_loss):", "and val_loss < args.target_loss):", TRAIN),
++    ("resume accepts a different plan", "train.py",
++     "if int(previous) != int(schedule[key]):\n                    raise ValueError(\n"
++     "                        f\"Resume training-plan",
++     "if False:\n                    raise ValueError(\n"
++     "                        f\"Resume training-plan", TRAIN),
++    ("cooldown checkpoint at the data boundary", "train.py",
++     "if step + 1 == lr_decay_start:", "if step + 1 == stage1_steps:", TRAIN),
++    ("leftover target checkpoint silently kept", "train.py",
++     "if target_saved and args.resume is None:", "if False:", TRAIN),
++    ("replayed tokens not charged", "experiments/track_b/runlog.py",
++     "\"consumed_tokens\": record[\"tokens\"] + self.replayed_tokens,",
++     "\"consumed_tokens\": record[\"tokens\"],", TOOLS),
++    ("off-grid evaluations counted", "experiments/track_b/runlog.py",
++     "if point[\"loss\"] <= target and self.scheduled(point[\"step\"]):",
++     "if point[\"loss\"] <= target:", TOOLS),
++    ("verdict ignores the ablation", "experiments/track_b/analyze.py",
++     "if ablation is not None and ablation <= candidate:", "if False:", TOOLS),
++    ("different save policy accepted", "experiments/track_b/analyze.py",
++     "if not pilot and run.args.get(\"target_loss\") != TARGET_CE:", "if False:", TOOLS),
++    ("ablation launched with the feature", "scripts/run_track_b.sh",
++     "ablation)         mode=off;     short=1 ;;", "ablation)         mode=bigram;  short=1 ;;",
++     LAUNCH),
++    ("control launched on the short plan", "scripts/run_track_b.sh",
++     "control)          mode=off;     short=0 ;;", "control)          mode=off;     short=1 ;;",
++     LAUNCH),
++    ("short plan differs from the registration", "scripts/run_track_b.sh",
++     "TRAIN_TOKENS=2703360000", "TRAIN_TOKENS=2600000000", LAUNCH),
++    ("plan never reaches the trainer", "scripts/train.sh",
++     "${plan_args[@]+\"${plan_args[@]}\"} \\\n", "", LAUNCH),
++]
++
++
++def main() -> None:
++    if hasattr(sys.stdout, "reconfigure"):
++        sys.stdout.reconfigure(encoding="utf-8")
++    environment = {**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
++    missed = 0
++    for number, (label, filename, old, new, module) in enumerate(MUTANTS, 1):
++        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
++            copy = Path(directory) / "repo"
++            shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(
++                ".venv", "data", "runs", "results", "submission", "__pycache__"))
++            # One test reads the historical metrics; everything else is source.
++            target = copy / filename
++            text = target.read_text(encoding="utf-8")
++            if text.count(old) != 1:
++                raise SystemExit(f"mutant {label!r}: expected one match, found {text.count(old)}")
++            target.write_text(text.replace(old, new), encoding="utf-8", newline="\n")
++            result = subprocess.run(
++                [sys.executable, "-m", "unittest", module], cwd=copy, env=environment,
++                capture_output=True, text=True, encoding="utf-8", errors="replace")
++            summary = [line for line in result.stderr.splitlines()
++                       if line.startswith(("FAILED", "OK", "Ran "))]
++            caught = result.returncode != 0
++            missed += not caught
++            print(f"{number:2d} {'CAUGHT' if caught else 'MISSED'}  {label}: "
++                  f"{' | '.join(summary)}", flush=True)
++    print(f"mutants={len(MUTANTS)} missed={missed}")
++    sys.exit(1 if missed else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/track_b/pilot.py b/experiments/track_b/pilot.py
+new file mode 100644
+index 0000000..d1b0ca7
+--- /dev/null
++++ b/experiments/track_b/pilot.py
+@@ -0,0 +1,157 @@
++"""Scaled-down CPU pilot of the Track B comparison. NOT a Track B result.
++
++It runs the real ``train.py`` (data mixture, warmup/cooldown, sampled softmax,
++Muon, frozen validation, target saving) with a 6-layer, width-128 MiniPLE on a
++small prefix of a genuinely prepared corpus. Only the model size and the token
++budgets are scaled down. The pilot target is the same-seed control's final CE.
++
++    python experiments/track_b/pilot.py --data-dir data/local_smoke_36m --out runs/pilot
++
++Its purpose is to exercise the whole pipeline and to look for gross failures; the
++plan registered in submission/PROPOSAL.md is not tuned to its numbers.
++"""
++from __future__ import annotations
++
++import argparse
++from dataclasses import dataclass
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import time
++
++HERE = Path(__file__).resolve().parent
++ROOT = HERE.parents[1]
++sys.path.insert(0, str(ROOT))
++sys.path.insert(0, str(HERE))
++import make_subset  # noqa: E402
++from runlog import ARMS, Run  # noqa: E402
++
++MICRO_BATCH, SEQ_LEN, GRAD_ACCUM = 32, 256, 1
++STEP = MICRO_BATCH * SEQ_LEN * GRAD_ACCUM  # 8,192 tokens per update
++# Data schedule: the reference proportions (mixture at 50%, 50/25/25 at 70%).
++MIX_STEPS, STAGE1_STEPS, DECAY_STEPS = 300, 420, 180
++# Short plan: 90% of the updates with the same 70/30 split, as in the 3B design.
++SHORT_TRAIN_STEPS, SHORT_DECAY_START = 540, 378
++EVAL_INTERVAL, EVAL_SEQUENCES, WARMUP_STEPS = 30, 128, 12
++# About 8.3M parameters; the bigram table adds ~6% (the full model gains 5.8%).
++NGRAM_BUCKETS, NGRAM_DIM = 32_768, 16
++
++
++def run_arm(arm: str, data: Path, out: Path, seed: int, target: float | None,
++            threads: int) -> None:
++    """Child process: shrink the model, then hand over to the unmodified main()."""
++    import torch
++    import train
++    from model import MiniPLEConfig
++
++    @dataclass
++    class PilotConfig(MiniPLEConfig):
++        n_layers: int = 6
++        d_model: int = 128
++        d_ff: int = 384
++        n_heads: int = 4
++        n_kv_heads: int = 2
++        head_dim: int = 32
++        local_window: int = 64
++        attention_pattern: str = "GGLLLG"
++        ple_dim: int = 16
++
++    train.MiniPLEConfig = PilotConfig
++    train.check_parameter_band = lambda parameters: None  # scaled-down model
++    torch.set_num_threads(threads)
++    mode, short = ARMS[arm]
++    arguments = [
++        "train.py", "--data-dir", str(data), "--out-dir", str(out), "--device", "cpu",
++        "--dtype", "fp32", "--attn", "sdpa", "--loss-backend", "chunked",
++        "--micro-batch", str(MICRO_BATCH), "--seq-len", str(SEQ_LEN),
++        "--grad-accum", str(GRAD_ACCUM), "--mix-start-tokens", str(MIX_STEPS * STEP),
++        "--stage1-tokens", str(STAGE1_STEPS * STEP), "--decay-tokens", str(DECAY_STEPS * STEP),
++        "--warmup-tokens", str(WARMUP_STEPS * STEP),
++        # Four times the course peak rates, for a small model and batch; same in all arms.
++        "--lr", "2.4e-3", "--muon-lr", "3.2e-3",
++        "--eval-interval", str(EVAL_INTERVAL), "--eval-sequences", str(EVAL_SEQUENCES),
++        "--log-interval", "10", "--save-interval", "0", "--seed", str(seed),
++        "--ngram-mode", mode, "--ngram-buckets", str(NGRAM_BUCKETS),
++        "--ngram-dim", str(NGRAM_DIM),
++    ]
++    if short:
++        arguments += ["--train-tokens", str(SHORT_TRAIN_STEPS * STEP),
++                      "--lr-decay-start-tokens", str(SHORT_DECAY_START * STEP)]
++    if target is not None:
++        arguments += ["--target-loss", repr(target)]
++    sys.argv = arguments
++    train.main()
++
++
++def set_aside(out: Path) -> Path:
++    """Rename an interrupted attempt so it is kept, never overwritten or reused."""
++    number = 1
++    while (target := out.with_name(f"{out.name}_interrupted{number}")).exists():
++        number += 1
++    out.rename(target)
++    return target
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__,
++                                     formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--data-dir", type=Path, required=True)
++    parser.add_argument("--out", type=Path, default=ROOT / "runs/pilot")
++    parser.add_argument("--seed", type=int, nargs="+", default=[1337])
++    parser.add_argument("--threads", type=int, default=4)
++    parser.add_argument("--keep-checkpoints", action="store_true")
++    parser.add_argument("--arm", choices=list(ARMS), help=argparse.SUPPRESS)
++    parser.add_argument("--target", type=float, help=argparse.SUPPRESS)
++    args = parser.parse_args()
++    if args.arm:  # child process
++        run_arm(args.arm, args.data_dir, args.out, args.seed[0], args.target, args.threads)
++        return
++
++    data = args.out / "data"
++    if not (data / "metadata.json").exists():
++        make_subset.main([
++            "--source", str(args.data_dir), "--out", str(data), "--mix-steps", str(MIX_STEPS),
++            "--stage1-steps", str(STAGE1_STEPS), "--decay-steps", str(DECAY_STEPS),
++            "--micro-batch", str(MICRO_BATCH), "--seq-len", str(SEQ_LEN),
++            "--grad-accum", str(GRAD_ACCUM)])
++    environment = {**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1",
++                   "PYTHONUNBUFFERED": "1", "OMP_NUM_THREADS": str(args.threads)}
++    for seed in args.seed:
++        target = None
++        for arm in ("control", "candidate", "ablation"):
++            out = args.out / f"{arm}_seed{seed}"
++            if (out / "metrics.jsonl").exists() and not Run(out).complete:
++                kept = set_aside(out)
++                print(f"{out.name}: unfinished earlier attempt kept as {kept.name}", flush=True)
++            if (out / "metrics.jsonl").exists():
++                print(f"{out.name}: already complete, not repeated", flush=True)
++            else:
++                out.mkdir(parents=True, exist_ok=True)
++                command = [sys.executable, "-u", str(Path(__file__).resolve()), "--arm", arm,
++                           "--data-dir", str(data), "--out", str(out), "--seed", str(seed),
++                           "--threads", str(args.threads)]
++                if target is not None:
++                    command += ["--target", repr(target)]
++                start = time.perf_counter()
++                print(f"{out.name}: started {time.strftime('%H:%M:%S')}", flush=True)
++                with (out / "train.log").open("w", encoding="utf-8") as log:
++                    result = subprocess.run(command, cwd=ROOT, env=environment, stdout=log,
++                                            stderr=subprocess.STDOUT)
++                if result.returncode:
++                    sys.exit((out / "train.log").read_text(encoding="utf-8")[-4000:])
++                print(f"{out.name}: finished in {(time.perf_counter() - start) / 60:.1f} min",
++                      flush=True)
++            if arm == "control":
++                target = Run(out).final()["loss"]
++                print(f"pilot target for seed {seed} (control final CE): {target:.6f}", flush=True)
++            if not args.keep_checkpoints:
++                for checkpoint in out.glob("*.pt"):
++                    checkpoint.unlink()
++    print("pilot runs complete; analyze with experiments/track_b/analyze.py --pilot", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/track_b/plot_schedule.py b/experiments/track_b/plot_schedule.py
+new file mode 100644
+index 0000000..aab1921
+--- /dev/null
++++ b/experiments/track_b/plot_schedule.py
+@@ -0,0 +1,108 @@
++"""Draw the reference and short training plans from the trainer's own functions.
++
++This is a design figure computed from formulas, not a training result.
++
++    python experiments/track_b/plot_schedule.py --out results/design
++"""
++from __future__ import annotations
++
++import argparse
++import csv
++import json
++import math
++from pathlib import Path
++import sys
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT))
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from runlog import (REFERENCE_TOKENS, SHORT_DECAY_START_TOKENS,  # noqa: E402
++                    SHORT_TRAIN_TOKENS)
++from sampled_softmax import schedule_transitions  # noqa: E402
++from train import wsd_lr  # noqa: E402
++
++TOKENS_PER_STEP = 163_840
++VOCAB = 32_768
++STAGE1_STEPS = 2_100_000_000 // TOKENS_PER_STEP
++MIX_STEPS = 1_500_000_000 // TOKENS_PER_STEP
++WARMUP_STEPS = math.ceil(10_000_000 / TOKENS_PER_STEP)
++PLANS = {
++    "reference": (REFERENCE_TOKENS // TOKENS_PER_STEP, STAGE1_STEPS, "#2a78d6"),
++    "short": (SHORT_TRAIN_TOKENS // TOKENS_PER_STEP,
++              SHORT_DECAY_START_TOKENS // TOKENS_PER_STEP, "#eb6834"),
++}
++
++
++def describe() -> dict:
++    report = {}
++    for name, (steps, decay_start, _) in PLANS.items():
++        report[name] = {
++            "updates": steps, "tokens": steps * TOKENS_PER_STEP,
++            "warmup_updates": WARMUP_STEPS, "cooldown_start_update": decay_start,
++            "cooldown_start_tokens": decay_start * TOKENS_PER_STEP,
++            "cooldown_updates": steps - decay_start,
++            "cooldown_fraction": (steps - decay_start) / steps,
++            "data_mix_start_update": MIX_STEPS, "data_50_25_25_start_update": STAGE1_STEPS,
++            "tokens_in_50_25_25_mixture": max(0, steps - STAGE1_STEPS) * TOKENS_PER_STEP,
++            "sampled_softmax": [{"from_update": start, "candidates": p or VOCAB}
++                                for start, p in schedule_transitions(
++                                    steps, VOCAB, full_start_step=decay_start)],
++            "scheduled_evaluations": steps // 250 + (1 if steps % 250 else 0),
++        }
++    return report
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__,
++                                     formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--out", type=Path, default=ROOT / "results/design")
++    args = parser.parse_args()
++    args.out.mkdir(parents=True, exist_ok=True)
++    report = describe()
++    (args.out / "schedules.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
++
++    import matplotlib
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++
++    figure, axis = plt.subplots(figsize=(10, 4.2), layout="constrained")
++    figure.set_facecolor("#fcfcfb")
++    axis.set_facecolor("#fcfcfb")
++    curves = {}
++    for name, (steps, decay_start, color) in PLANS.items():
++        x = [(step + 1) * TOKENS_PER_STEP / 1e9 for step in range(steps)]
++        y = [wsd_lr(step, steps, decay_start, 1.0, WARMUP_STEPS) for step in range(steps)]
++        curves[name] = y
++        axis.plot(x, y, color=color, linewidth=2,
++                  label=f"{name} plan: {steps * TOKENS_PER_STEP / 1e9:.3f}B tokens, cooldown from "
++                        f"{decay_start * TOKENS_PER_STEP / 1e9:.3f}B")
++    for step, label in ((MIX_STEPS, "data 75/12.5/12.5"), (STAGE1_STEPS, "data 50/25/25")):
++        axis.axvline(step * TOKENS_PER_STEP / 1e9, color="#c3c2b7", linewidth=1, linestyle=":")
++        axis.text(step * TOKENS_PER_STEP / 1e9, 0.03, f" {label} (all plans)", rotation=90,
++                  va="bottom", fontsize=7, color="#898781", transform=axis.get_xaxis_transform())
++    axis.set_title("Learning-rate plans (design, computed from wsd_lr) — data boundaries are shared",
++                   loc="left", fontsize=10, color="#0b0b0b")
++    axis.set_xlabel("Predicted training tokens (billions)", fontsize=9, color="#898781")
++    axis.set_ylabel("Fraction of peak learning rate", fontsize=9, color="#898781")
++    axis.grid(color="#e1e0d9", linewidth=0.8)
++    axis.tick_params(colors="#898781", labelsize=8)
++    for side in ("top", "right"):
++        axis.spines[side].set_visible(False)
++    for side in ("left", "bottom"):
++        axis.spines[side].set_color("#c3c2b7")
++    axis.set_ylim(0, 1.18)
++    axis.legend(fontsize=8, frameon=False, loc="upper left", labelcolor="#0b0b0b")
++    figure.savefig(args.out / "schedules.png", dpi=160)
++    plt.close(figure)
++
++    with (args.out / "schedules.csv").open("w", newline="", encoding="utf-8") as stream:
++        writer = csv.writer(stream)
++        writer.writerow(["update", "tokens", "reference_lr_fraction", "short_lr_fraction"])
++        for step in range(PLANS["reference"][0]):
++            short = curves["short"][step] if step < len(curves["short"]) else ""
++            writer.writerow([step + 1, (step + 1) * TOKENS_PER_STEP, curves["reference"][step], short])
++    print(json.dumps(report, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/track_b/runlog.py b/experiments/track_b/runlog.py
+new file mode 100644
+index 0000000..6e9d42f
+--- /dev/null
++++ b/experiments/track_b/runlog.py
+@@ -0,0 +1,144 @@
++"""Read a run's metrics.jsonl, including runs that were interrupted and resumed."""
++from __future__ import annotations
++
++import json
++from pathlib import Path
++import statistics
++
++REFERENCE_TOKENS = 2_999_910_400  # the A budget and the B cap
++TARGET_CE = 3.0081611946225166
++# The pre-registered short plan (see submission/PROPOSAL.md).
++SHORT_TRAIN_TOKENS = 2_703_360_000
++SHORT_DECAY_START_TOKENS = 1_892_352_000
++ARMS = {  # arm: (n-gram mode, uses the short plan)
++    "control": ("off", False),
++    "candidate": ("bigram", True),
++    "ablation": ("off", True),
++    "ablation_unigram": ("unigram", True),
++}
++
++
++class Run:
++    """The curve keeps the latest record per step; the score counts every exposure.
++
++    ``observations`` lists every scheduled validation in the order it happened,
++    with the tokens consumed up to that moment (replayed tokens included) and the
++    elapsed training seconds. A target crossing is judged on that list, so a
++    restart can neither erase an earlier crossing nor hide its cost.
++    """
++
++    def __init__(self, path: Path):
++        self.path = Path(path)
++        metrics = self.path / "metrics.jsonl"
++        if not metrics.is_file():
++            raise FileNotFoundError(f"No metrics.jsonl in {self.path}")
++        records = []
++        for line in metrics.read_text(encoding="utf-8").splitlines():
++            try:
++                records.append(json.loads(line))
++            except json.JSONDecodeError:
++                continue  # the trainer may still be appending the last line
++        starts = [record for record in records if record["event"] == "start"]
++        if not starts:
++            raise ValueError(f"{metrics} has no start record")
++        self.start = starts[0]
++        self.schedule = self.start["schedule"]
++        self.args = self.start["args"]
++        self.config = self.start["model_config"]
++        self.seed = int(self.args.get("seed", 1337))
++        self.mode = self.config.get("ngram_mode", "off")
++        self.parameters = self.start.get("parameters")
++        self.train: dict[int, dict] = {}
++        self.validation: dict[int, dict] = {}
++        self.observations: list[dict] = []
++        self.target_events: list[dict] = []
++        self.segments = 0
++        self.seconds = 0.0
++        self.replayed_tokens = 0
++        self.complete = False
++        segment_start = last_time = None
++        last_step = 0
++        for record in records:
++            event = record["event"]
++            if event == "start":
++                if segment_start is not None:
++                    self.seconds += last_time - segment_start
++                    # Steps already logged beyond the resume point run again.
++                    resume_at = int(record["step"])
++                    self.replayed_tokens += max(0, last_step - resume_at) * self.tokens_per_step
++                    for table in (self.train, self.validation):
++                        for step in [s for s in table if s > resume_at]:
++                            del table[step]
++                    last_step = resume_at
++                    self.complete = False
++                segment_start = record["time_unix"]
++                self.segments += 1
++            elif event in ("train", "validation"):
++                getattr(self, event)[record["step"]] = record
++                last_step = max(last_step, record["step"])
++                if event == "validation":
++                    self.observations.append({
++                        "step": record["step"], "loss": record["loss"],
++                        "schedule_tokens": record["tokens"],
++                        "consumed_tokens": record["tokens"] + self.replayed_tokens,
++                        "seconds": self.seconds + record["time_unix"] - segment_start,
++                    })
++            elif event == "target_reached":
++                self.target_events.append(record)
++            elif event == "complete":
++                self.complete = True
++            last_time = record["time_unix"]
++        self.seconds += last_time - segment_start
++        self.last_time = last_time
++
++    @property
++    def tokens_per_step(self) -> int:
++        return int(self.schedule["tokens_per_step"])
++
++    @property
++    def train_steps(self) -> int:
++        return int(self.schedule.get("train_steps", self.schedule["total_steps"]))
++
++    @property
++    def decay_start_step(self) -> int:
++        return int(self.schedule.get("lr_decay_start_step", self.schedule["stage1_steps"]))
++
++    @property
++    def planned_tokens(self) -> int:
++        return self.train_steps * self.tokens_per_step
++
++    @property
++    def step(self) -> int:
++        return max([0, *self.train, *self.validation])
++
++    @property
++    def consumed_tokens(self) -> int:
++        return self.step * self.tokens_per_step + self.replayed_tokens
++
++    def scheduled(self, step: int) -> bool:
++        interval = int(self.args.get("eval_interval", 250))
++        return step == self.train_steps or (interval > 0 and step % interval == 0)
++
++    def crossing(self, target: float) -> dict | None:
++        """First scheduled validation with CE <= target, with the one before it."""
++        for index, point in enumerate(self.observations):
++            if point["loss"] <= target and self.scheduled(point["step"]):
++                earlier = [p for p in self.observations[:index] if p["step"] < point["step"]]
++                return {**point, "preceding": earlier[-1] if earlier else None}
++        return None
++
++    def best(self) -> dict | None:
++        return min(self.observations, key=lambda p: p["loss"]) if self.observations else None
++
++    def final(self) -> dict | None:
++        return self.validation.get(self.train_steps) if self.complete else None
++
++    def tokens_per_second(self, last: int | None = None) -> float | None:
++        steps = sorted(self.train)[-last:] if last else sorted(self.train)
++        values = [self.train[s]["tokens_per_second"] for s in steps
++                  if "tokens_per_second" in self.train[s]]
++        return statistics.median(values) if values else None
++
++    def peak_gib(self, key: str = "peak_allocated_gib") -> float | None:
++        values = [record[key] for record in self.train.values() if key in record]
++        return max(values) if values else None
+diff --git a/experiments/track_b/smoke_test.py b/experiments/track_b/smoke_test.py
+new file mode 100644
+index 0000000..5e1d8da
+--- /dev/null
++++ b/experiments/track_b/smoke_test.py
+@@ -0,0 +1,177 @@
++"""CPU end-to-end smoke test of the real train.py with the full-size models.
++
++This is a correctness check, NOT a result: a few updates with a 64-token context
++(several minutes per run on a laptop CPU). On real prepared data it verifies that
++  1. without the new options, the modified code reproduces the original train.py;
++  2. the full-size candidate runs the short plan inside the size band, with the
++     same first-update loss as the control (zero-initialized projection);
++  3. the candidate stops at its plan with zero learning rate, and saves
++     target_reached.pt at the first scheduled validation that meets the target;
++  4. the saved target checkpoint reproduces the logged validation loss.
++
++    python experiments/track_b/smoke_test.py --source-data data/local_smoke_36m \
++        --original-repo PATH_TO_UNMODIFIED_RELEASE --work-dir PATH_FOR_CHECKPOINTS
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import time
++
++HERE = Path(__file__).resolve().parent
++ROOT = HERE.parents[1]
++sys.path.insert(0, str(ROOT))
++sys.path.insert(0, str(HERE))
++import make_subset  # noqa: E402
++
++SEQ_LEN, MICRO_BATCH, GRAD_ACCUM, EVAL_SEQUENCES = 64, 1, 8, 16
++STEP = SEQ_LEN * MICRO_BATCH * GRAD_ACCUM
++MIX_STEPS, STAGE1_STEPS, DECAY_STEPS = 1, 3, 2   # data schedule: 5 updates
++SHORT_TRAIN_STEPS, SHORT_DECAY_START = 4, 2      # short plan
++ALWAYS_MET = 100.0
++COMPARED = ("step", "loss", "grad_norm", "lr", "candidate_min", "candidate_max", "stage")
++
++
++def train(repo: Path, data: Path, out: Path, extra: list[str]) -> list[dict]:
++    if out.exists():
++        shutil.rmtree(out)
++    out.mkdir(parents=True)
++    command = [
++        sys.executable, "-u", "train.py", "--data-dir", str(data), "--out-dir", str(out),
++        "--stage1-tokens", str(STAGE1_STEPS * STEP), "--decay-tokens", str(DECAY_STEPS * STEP),
++        "--mix-start-tokens", str(MIX_STEPS * STEP), "--warmup-tokens", str(STEP),
++        "--micro-batch", str(MICRO_BATCH), "--seq-len", str(SEQ_LEN),
++        "--grad-accum", str(GRAD_ACCUM), "--eval-interval", "2",
++        "--eval-sequences", str(EVAL_SEQUENCES), "--log-interval", "1", "--save-interval", "0",
++        "--device", "cpu", "--dtype", "fp32", "--attn", "sdpa", "--loss-backend", "chunked",
++        "--seed", "1337", *extra,
++    ]
++    environment = {**os.environ, "PYTHONUTF8": "1", "OMP_NUM_THREADS": "4",
++                   "PYTHONDONTWRITEBYTECODE": "1"}
++    start = time.perf_counter()
++    with (out / "train.log").open("w", encoding="utf-8") as log:
++        result = subprocess.run(command, cwd=repo, env=environment, stdout=log,
++                                stderr=subprocess.STDOUT)
++    if result.returncode:
++        raise RuntimeError((out / "train.log").read_text(encoding="utf-8")[-4000:])
++    print(f"  finished {out.name} in {time.perf_counter() - start:.0f}s", flush=True)
++    return [json.loads(line) for line in
++            (out / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
++
++
++def trace(records: list[dict]) -> list[tuple]:
++    return [(r["event"], *(r.get(key) for key in COMPARED))
++            for r in records if r["event"] in ("train", "validation")]
++
++
++def events(records: list[dict], name: str) -> list[dict]:
++    return [r for r in records if r["event"] == name]
++
++
++def score_checkpoint(path: Path, data: Path) -> tuple[int, float]:
++    """Reload a saved checkpoint and recompute its validation loss on CPU."""
++    import torch
++    from model import MiniPLE, MiniPLEConfig
++    from train import MemmapTokenLoader, evaluate
++
++    state = torch.load(path, map_location="cpu", weights_only=False)
++    cfg = MiniPLEConfig.from_checkpoint(state["model_config"])
++    cfg.attn_backend, cfg.loss_backend = "sdpa", "chunked"
++    model = MiniPLE(cfg)
++    model.load_state_dict(state["model"], strict=True)
++    step = int(state["step"]) + 1
++    del state
++    loader = MemmapTokenLoader(data / "val_l2.bin", MICRO_BATCH, SEQ_LEN,
++                               torch.device("cpu"), seed=1)
++    torch.set_num_threads(4)
++    return step, evaluate(model, loader, EVAL_SEQUENCES, torch.device("cpu"), torch.float32)
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__,
++                                     formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--source-data", type=Path, required=True)
++    parser.add_argument("--original-repo", type=Path, required=True,
++                        help="Unmodified release, for the control-equivalence check")
++    parser.add_argument("--work-dir", type=Path, default=ROOT / "runs/smoke",
++                        help="Checkpoints (about 1.5 GB each) are written here")
++    parser.add_argument("--evidence-dir", type=Path, default=ROOT / "results/smoke")
++    args = parser.parse_args()
++
++    work = args.work_dir.resolve()
++    data = work / "data"
++    if data.exists():
++        shutil.rmtree(data)
++    make_subset.main([
++        "--source", str(args.source_data.resolve()), "--out", str(data),
++        "--mix-steps", str(MIX_STEPS), "--stage1-steps", str(STAGE1_STEPS),
++        "--decay-steps", str(DECAY_STEPS), "--micro-batch", str(MICRO_BATCH),
++        "--seq-len", str(SEQ_LEN), "--grad-accum", str(GRAD_ACCUM)])
++
++    def clean(out: Path, keep: tuple[str, ...] = ()) -> None:
++        for checkpoint in out.glob("*.pt"):
++            if checkpoint.name not in keep:
++                checkpoint.unlink()
++
++    runs = {"original": train(args.original_repo.resolve(), data, work / "original", [])}
++    clean(work / "original")
++    runs["control"] = train(ROOT, data, work / "control", [])
++    clean(work / "control")
++    runs["candidate"] = train(ROOT, data, work / "candidate", [
++        "--ngram-mode", "bigram", "--train-tokens", str(SHORT_TRAIN_STEPS * STEP),
++        "--lr-decay-start-tokens", str(SHORT_DECAY_START * STEP),
++        "--target-loss", str(ALWAYS_MET)])
++    target_path = work / "candidate/target_reached.pt"
++    clean(work / "candidate", keep=("target_reached.pt",))
++
++    candidate = runs["candidate"]
++    reached = events(candidate, "target_reached")
++    first_validation = events(candidate, "validation")[0]
++    step, rescored = score_checkpoint(target_path, data) if target_path.exists() else (None, None)
++    start = candidate[0]
++    checks = {
++        "control_matches_original_train_py_exactly":
++            trace(runs["original"]) == trace(runs["control"]),
++        "candidate_first_update_loss_equals_control":
++            events(candidate, "train")[0]["loss"] == events(runs["control"], "train")[0]["loss"],
++        "candidate_stops_at_short_plan":
++            events(candidate, "complete")[0]["step"] == SHORT_TRAIN_STEPS,
++        "control_runs_whole_data_schedule":
++            events(runs["control"], "complete")[0]["step"] == STAGE1_STEPS + DECAY_STEPS,
++        "candidate_final_learning_rate_is_zero": events(candidate, "train")[-1]["lr"] == 0.0,
++        "target_saved_once_at_first_scheduled_validation":
++            len(reached) == 1 and reached[0]["step"] == first_validation["step"],
++        "target_checkpoint_matches_logged_step": step == first_validation["step"],
++        "target_checkpoint_reproduces_logged_loss":
++            rescored is not None and abs(rescored - first_validation["loss"]) < 1e-5,
++    }
++    clean(work / "candidate")
++    summary = {
++        "label": "CPU smoke test; correctness only, not a quality or efficiency result",
++        "tokens_per_update": STEP, "context": SEQ_LEN, "validation_rows": EVAL_SEQUENCES,
++        "parameters": {"control": runs["control"][0]["parameters"],
++                       "candidate": start["parameters"]},
++        "first_update_loss": {name: events(records, "train")[0]["loss"]
++                              for name, records in runs.items()},
++        "logged_target_loss": first_validation["loss"], "rescored_target_loss": rescored,
++        "checks": checks,
++    }
++    args.evidence_dir.mkdir(parents=True, exist_ok=True)
++    for name in runs:
++        for filename in ("metrics.jsonl", "train.log"):
++            shutil.copy2(work / name / filename, args.evidence_dir / f"{name}.{filename}")
++    (args.evidence_dir / "summary.json").write_text(
++        json.dumps(summary, indent=2) + "\n", encoding="utf-8")
++    print(json.dumps(summary, indent=2))
++    if not all(checks.values()):
++        sys.exit("SMOKE TEST FAILED")
++    print("SMOKE TEST PASSED")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/inference.py b/inference.py
+index 667e44a..3c05423 100644
+--- a/inference.py
++++ b/inference.py
+@@ -42,6 +42,11 @@ class KVGenerator:
+                        torch.empty(shape, device=weight.device, dtype=weight.dtype))
+                       for _ in model.blocks]
+         self.token = torch.zeros((batch_size, 1), device=weight.device, dtype=torch.long)
++        # N-gram models also need the token before each decoded chunk; the id
++        # vocab_size means "none yet". Unused by the reference model.
++        self.uses_ngram = model.cfg.ngram_mode != "off"
++        self.previous = torch.full((batch_size, 1), model.cfg.vocab_size,
++                                   device=weight.device, dtype=torch.long)
+         self.decode = (torch.compile(model.forward_cached, fullgraph=True, dynamic=False,
+                                      mode="max-autotune-no-cudagraphs")
+                        if compile_decode else model.forward_cached)
+@@ -67,9 +72,17 @@ class KVGenerator:
+         choice = torch.multinomial(probs, 1)
+         return choice if indices is None else indices.gather(-1, choice)
+ 
++    def _forward(self, forward, tokens: torch.Tensor) -> torch.Tensor:
++        """Run one cached forward, then remember the last token for the next one."""
++        if not self.uses_ngram:
++            return forward(tokens, self.cache, self.lengths)
++        logits = forward(tokens, self.cache, self.lengths, self.previous)
++        self.previous.copy_(tokens[:, -1:])
++        return logits
++
+     @torch.inference_mode()
+     def _decode_step(self):
+-        logits = self.decode(self.token, self.cache, self.lengths)
++        logits = self._forward(self.decode, self.token)
+         self.token.copy_(self._sample(logits))
+ 
+     @torch.inference_mode()
+@@ -86,7 +99,7 @@ class KVGenerator:
+                 prompt = torch.zeros((self.batch_size, self.prefill_chunk_size),
+                                      device=self.token.device, dtype=torch.long)
+                 self.lengths.zero_()
+-                self.decode(prompt, self.cache, self.lengths)
++                self._forward(self.decode, prompt)
+             for _ in range(3):
+                 self.lengths.zero_()
+                 self._decode_step()
+@@ -116,6 +129,7 @@ class KVGenerator:
+             raise ValueError("Prompt plus generated tokens must fit max_seq_len")
+         self.prepare()
+         self.lengths.zero_()
++        self.previous.fill_(self.model.cfg.vocab_size)
+         # Bound temporary activations separately from the persistent KV cache.
+         for offset in range(0, input_ids.shape[1], self.prefill_chunk_size):
+             chunk = input_ids[:, offset:offset + self.prefill_chunk_size].contiguous()
+@@ -123,7 +137,7 @@ class KVGenerator:
+             # stay eager to avoid a new compilation for every prompt length.
+             forward = (self.decode if chunk.shape[1] == self.prefill_chunk_size
+                        else self.model.forward_cached)
+-            logits = forward(chunk, self.cache, self.lengths)
++            logits = self._forward(forward, chunk)
+         self.token.copy_(self._sample(logits))
+         output = torch.empty((self.batch_size, max_new_tokens),
+                              device=self.token.device, dtype=torch.long)
+diff --git a/loss_plots.py b/loss_plots.py
+index 7a696d3..2f17237 100644
+--- a/loss_plots.py
++++ b/loss_plots.py
+@@ -44,9 +44,15 @@ def save_loss_plots(out_dir: Path) -> None:
+     current = max(r["tokens"] for r in training + validation)
+     start = next((r for r in records if r.get("event") == "start"), {})
+     schedule = start.get("schedule", {})
++    boundaries = [("mix_start_scheduled_tokens", "Data mix"),
++                  ("stage1_scheduled_tokens", "Cooldown / full softmax")]
++    cooldown = schedule.get("lr_decay_start_scheduled_tokens")
++    if cooldown is not None and cooldown != schedule.get("stage1_scheduled_tokens"):
++        # A shorter training plan moves the cooldown, not the data mixture.
++        boundaries[1:] = [("stage1_scheduled_tokens", "Data 50/25/25"),
++                          ("lr_decay_start_scheduled_tokens", "Cooldown / full softmax")]
+     for ax, title in zip(axes, ("Training CE (candidate-dependent)", "Full-vocabulary L2 validation CE")):
+-        for key, label in (("mix_start_scheduled_tokens", "Data mix"),
+-                           ("stage1_scheduled_tokens", "Cooldown / full softmax")):
++        for key, label in boundaries:
+             boundary = schedule.get(key, 0)
+             if 0 < boundary <= current:
+                 ax.axvline(boundary / 1e9, color="gray", linestyle="--", alpha=.6)
+diff --git a/model.py b/model.py
+index 4e1fcc0..bf8c322 100644
+--- a/model.py
++++ b/model.py
+@@ -65,6 +65,15 @@ class MiniPLEConfig:
+ 
+     gradient_checkpointing: bool = False
+ 
++    # Causal hashed n-gram input feature. "off" is the reference model.
++    #   bigram  - bucket depends on (previous token, current token): the candidate
++    #   unigram - previous token is masked, bucket depends on the current token
++    #             only: an optional ablation with identical tensors and compute
++    ngram_mode: str = "off"
++    ngram_buckets: int = 131_072  # power of two; 4x the vocabulary
++    ngram_dim: int = 64
++    ngram_bos_id: int = 32_759  # <|bos|>: no n-gram context crosses a document
++
+     @classmethod
+     def from_checkpoint(cls, config: dict) -> "MiniPLEConfig":
+         if config.get("architecture_version") != 2:
+@@ -98,6 +107,51 @@ class MiniPLEConfig:
+             raise ValueError("attn_backend must be one of: auto, flash, sdpa")
+         if self.loss_backend not in {"auto", "torch", "liger", "chunked"}:
+             raise ValueError("loss_backend must be one of: auto, torch, liger, chunked")
++        if self.ngram_mode not in {"off", "bigram", "unigram"}:
++            raise ValueError("ngram_mode must be one of: off, bigram, unigram")
++        if self.ngram_mode != "off":
++            if (not 2 <= self.ngram_buckets <= 2**30
++                    or self.ngram_buckets & (self.ngram_buckets - 1)):
++                raise ValueError("ngram_buckets must be a power of two in [2, 2**30]")
++            if self.ngram_dim <= 0:
++                raise ValueError("ngram_dim must be positive")
++            if not 0 <= self.ngram_bos_id < self.vocab_size:
++                raise ValueError("ngram_bos_id must be a vocabulary id")
++            # Pair keys must stay below 2**31 so the int64 hash cannot overflow.
++            if (self.vocab_size + 1) ** 2 > 2**31:
++                raise ValueError("vocab_size is too large for the n-gram pair key")
++
++
++# Knuth's multiplicative constant (about 2**32 divided by the golden ratio).
++NGRAM_HASH_MULTIPLIER = 2_654_435_761
++
++
++def ngram_bucket_ids(input_ids: torch.Tensor, previous_tokens: Optional[torch.Tensor],
++                     vocab_size: int, buckets: int, bos_id: int,
++                     mode: str = "bigram") -> torch.Tensor:
++    """Hash (previous token, current token) pairs into [0, buckets). Shape [B, T].
++
++    Position t reads only input_ids[t-1] and input_ids[t], so the feature is
++    causal. The id ``vocab_size`` marks "no previous token". It is used at the
++    first position when ``previous_tokens`` ([B, 1], the token preceding this
++    chunk during cached decoding) is not given, wherever the current token is
++    BOS (a document never sees its predecessor), and at every position in
++    ``unigram`` mode.
++    """
++    none = vocab_size
++    if mode == "unigram":
++        previous = torch.full_like(input_ids, none)
++    elif mode == "bigram":
++        first = (torch.full_like(input_ids[:, :1], none)
++                 if previous_tokens is None else previous_tokens)
++        previous = torch.cat((first, input_ids[:, :-1]), dim=1)
++        previous = previous.masked_fill(input_ids == bos_id, none)
++    else:
++        raise ValueError("mode must be bigram or unigram")
++    key = previous * (vocab_size + 1) + input_ids
++    # High bits of the 32-bit product mix better than the low bits.
++    shift = 32 - (buckets.bit_length() - 1)
++    return ((key * NGRAM_HASH_MULTIPLIER) & 0xFFFFFFFF) >> shift
+ 
+ 
+ class RotaryEmbedding(nn.Module):
+@@ -253,6 +307,22 @@ class PLEInjection(nn.Module):
+         return self.out_norm(update)
+ 
+ 
++class HashedNgramFeature(nn.Module):
++    """Low-rank hashed n-gram table, normalized and projected into the residual.
++
++    The projection starts at zero, so a freshly initialized model computes
++    exactly the same function as the reference model with the same seed.
++    """
++
++    def __init__(self, cfg: MiniPLEConfig):
++        super().__init__()
++        self.table = nn.Embedding(cfg.ngram_buckets, cfg.ngram_dim)
++        self.norm = nn.RMSNorm(cfg.ngram_dim, eps=cfg.rms_eps)
++        self.proj = nn.Linear(cfg.ngram_dim, cfg.d_model, bias=False)
++        nn.init.normal_(self.table.weight, mean=0.0, std=0.02)
++        nn.init.zeros_(self.proj.weight)
++
++
+ class MiniPLEBlock(nn.Module):
+     def __init__(self, cfg: MiniPLEConfig, is_local: bool):
+         super().__init__()
+@@ -321,6 +391,13 @@ class MiniPLE(nn.Module):
+         self.apply(self._init_weights)
+         self._zero_init_residual_projections()
+ 
++        # Built last and under a forked RNG: every reference tensor, and the
++        # global random state afterwards, match the control for the same seed.
++        self.ngram = None
++        if cfg.ngram_mode != "off":
++            with torch.random.fork_rng(devices=[]):
++                self.ngram = HashedNgramFeature(cfg)
++
+     @staticmethod
+     def _init_weights(module: nn.Module) -> None:
+         if isinstance(module, nn.Linear):
+@@ -359,7 +436,18 @@ class MiniPLE(nn.Module):
+         )
+         return (static + contextual) * (1.0 / math.sqrt(2.0))
+ 
+-    def _decoder(self, input_ids: torch.Tensor, kv_cache=None, cache_lengths=None) -> torch.Tensor:
++    def _ngram_residual(self, input_ids: torch.Tensor,
++                        previous_tokens: Optional[torch.Tensor]) -> torch.Tensor:
++        cfg = self.cfg
++        buckets = ngram_bucket_ids(
++            input_ids, previous_tokens, cfg.vocab_size, cfg.ngram_buckets,
++            cfg.ngram_bos_id, cfg.ngram_mode,
++        )
++        features = self._cast_embedding_activation(self.ngram.table(buckets))
++        return self.ngram.proj(self.ngram.norm(features))
++
++    def _decoder(self, input_ids: torch.Tensor, kv_cache=None, cache_lengths=None,
++                 previous_tokens: Optional[torch.Tensor] = None) -> torch.Tensor:
+         _, t = input_ids.shape
+         if t > self.cfg.max_seq_len:
+             raise ValueError(
+@@ -368,6 +456,9 @@ class MiniPLE(nn.Module):
+ 
+         token_emb = self._cast_embedding_activation(self.token_embedding(input_ids))
+         x = token_emb * math.sqrt(self.cfg.d_model)
++        if self.ngram is not None:
++            # Enters the residual stream only; PLE keeps its reference inputs.
++            x = x + self._ngram_residual(input_ids, previous_tokens).to(x.dtype)
+         # Split once so backward assembles layer gradients together.
+         layer_ples = self._build_ple(input_ids, token_emb).unbind(dim=2)
+         mask = self.local_mask[:t, :t]
+@@ -384,12 +475,15 @@ class MiniPLE(nn.Module):
+             cache_lengths.add_(t)
+         return hidden
+ 
+-    def forward_cached(self, input_ids: torch.Tensor, kv_cache, cache_lengths) -> torch.Tensor:
++    def forward_cached(self, input_ids: torch.Tensor, kv_cache, cache_lengths,
++                       previous_tokens: Optional[torch.Tensor] = None) -> torch.Tensor:
+         """Append tokens to the inference cache and project only the final position.
+ 
+         Use inference.KVGenerator to allocate caches and enforce context bounds.
++        N-gram models also need ``previous_tokens``: the [B, 1] token preceding
++        this chunk (``vocab_size`` before the first chunk).
+         """
+-        hidden = self._decoder(input_ids, kv_cache, cache_lengths)
++        hidden = self._decoder(input_ids, kv_cache, cache_lengths, previous_tokens)
+         return F.linear(hidden[:, -1], self.token_embedding.weight)
+ 
+     @staticmethod
+diff --git a/scripts/eval_track_b.sh b/scripts/eval_track_b.sh
+new file mode 100644
+index 0000000..0a314c3
+--- /dev/null
++++ b/scripts/eval_track_b.sh
+@@ -0,0 +1,32 @@
++#!/usr/bin/env bash
++# Final measurements for one finished run (use on the rented GPU).
++#   GPU_ID=0 bash scripts/eval_track_b.sh runs/track_b/candidate_seed1337
++# Scores target_reached.pt when the run reached the target, otherwise the final
++# checkpoint. The four benchmarks need once:
++#   python -m pip install -r requirements-eval.txt
++set -euo pipefail
++cd "$(dirname "${BASH_SOURCE[0]}")/.."
++python_bin="${PYTHON:-$PWD/.venv/bin/python}"
++run="${1:?Usage: GPU_ID=0 bash scripts/eval_track_b.sh RUN_DIRECTORY}"
++if [[ -f "$run/target_reached.pt" ]]; then
++  checkpoint="$run/target_reached.pt"
++  echo "Qualifying checkpoint found."
++else
++  checkpoint="$run/final_l3_mix.pt"
++  echo "TARGET NOT REACHED in this run; scoring the final checkpoint."
++fi
++[[ -f "$checkpoint" ]] || { echo "No checkpoint: $checkpoint" >&2; exit 1; }
++export CUDA_VISIBLE_DEVICES="$(nvidia-smi -i "${GPU_ID:-0}" --query-gpu=uuid --format=csv,noheader)"
++export PYTHONUNBUFFERED=1
++
++# Same evaluator settings as the training monitor (batch 20).
++"$python_bin" scripts/evaluate_loss.py --checkpoint "$checkpoint" \
++  --data-dir baselines/validation --batch-size 20 --out "$run/validation.json"
++# Full benchmark suite, no --limit.
++"$python_bin" scripts/evaluate.py --checkpoint "$checkpoint" \
++  --data-dir baselines/validation --batch-size 8 --out "$run/evaluation.json"
++"$python_bin" loss_plots.py "$run"
++"$python_bin" experiments/track_b/collect_env.py --out "$run/environment.json" \
++  --data-dir "${DATA_DIR:-data/ultrafineweb_3b}"
++sha256sum "$checkpoint" | tee "$run/checkpoint.sha256"
++echo "Done. Copy $run to your own computer before deleting the rented machine."
+diff --git a/scripts/gpu_pilot_track_b.sh b/scripts/gpu_pilot_track_b.sh
+new file mode 100644
+index 0000000..ffa2807
+--- /dev/null
++++ b/scripts/gpu_pilot_track_b.sh
+@@ -0,0 +1,38 @@
++#!/usr/bin/env bash
++# A few minutes per arm with the real GPU settings (FlashAttention, Liger, BF16,
++# torch.compile), BEFORE paying for the long runs. Not a result.
++#   GPU_ID=0 bash scripts/gpu_pilot_track_b.sh        (needs data/ultrafineweb_3b)
++set -euo pipefail
++cd "$(dirname "${BASH_SOURCE[0]}")/.."
++export PYTHON="${PYTHON:-$PWD/.venv/bin/python}"
++source_data="${DATA_DIR:-data/ultrafineweb_3b}"
++pilot_data=data/track_b_gpu_pilot
++pilot_runs=runs/track_b_gpu_pilot
++step=163840 # tokens per update: 20 x 2048 x 4
++[[ -f "$pilot_data/metadata.json" ]] || "$PYTHON" experiments/track_b/make_subset.py \
++  --source "$source_data" --out "$pilot_data" --mix-steps 20 --stage1-steps 40 --decay-steps 20
++mkdir -p "$pilot_runs"
++
++# name : n-gram mode : updates to train : first cooldown update
++for spec in control:off:60:40 candidate:bigram:54:38 ablation:off:54:38; do
++  IFS=: read -r arm mode train cooldown <<<"$spec"
++  echo "=== pilot: $arm ==="
++  # A target of 100 is always met: this exercises the target checkpoint save.
++  DATA_DIR="$pilot_data" OUT_DIR="$pilot_runs/$arm" NGRAM_MODE="$mode" \
++    MIX_START_TOKENS=$((20 * step)) STAGE1_TOKENS=$((40 * step)) \
++    DECAY_TOKENS=$((20 * step)) WARMUP_TOKENS=$((2 * step)) \
++    TRAIN_TOKENS=$((train * step)) LR_DECAY_START_TOKENS=$((cooldown * step)) \
++    TARGET_LOSS=100 bash scripts/train.sh
++  [[ -f "$pilot_runs/$arm/target_reached.pt" ]] || { echo "No target checkpoint: $arm" >&2; exit 1; }
++  if [[ "$arm" == candidate ]]; then
++    CUDA_VISIBLE_DEVICES="$(nvidia-smi -i "${GPU_ID:-0}" --query-gpu=uuid --format=csv,noheader)" \
++      "$PYTHON" experiments/track_b/check_cached_generation.py \
++      --checkpoint "$pilot_runs/$arm/target_reached.pt" | tee "$pilot_runs/generation_check.txt"
++  fi
++  rm -f "$pilot_runs/$arm"/*.pt # several GB of pilot checkpoints per arm
++done
++
++echo "=== control and ablation should print the same losses for steps 1-30 ==="
++grep -H '^step ' "$pilot_runs"/{control,ablation}/train.log
++echo "=== speed and memory ==="
++grep -H 'tok/s' "$pilot_runs"/*/train.log | tail -n 18
+diff --git a/scripts/run_track_b.sh b/scripts/run_track_b.sh
+new file mode 100644
+index 0000000..951398f
+--- /dev/null
++++ b/scripts/run_track_b.sh
+@@ -0,0 +1,35 @@
++#!/usr/bin/env bash
++# One arm of the Track B experiment, launched through the standard launcher.
++#   GPU_ID=0 bash scripts/run_track_b.sh ARM [--resume CHECKPOINT]
++# ARM: control | candidate | ablation | ablation_unigram (optional extra arm)
++# Optional environment: SEED (default 1337), DATA_DIR, OUT_DIR, GPU_ID, PYTHON.
++set -euo pipefail
++cd "$(dirname "${BASH_SOURCE[0]}")/.."
++usage="Usage: GPU_ID=0 bash scripts/run_track_b.sh control|candidate|ablation|ablation_unigram [--resume CHECKPOINT]"
++arm="${1:-}"
++case "$arm" in
++  control)          mode=off;     short=0 ;;  # reference model, reference 3B plan
++  candidate)        mode=bigram;  short=1 ;;  # bigram feature, short plan
++  ablation)         mode=off;     short=1 ;;  # no feature, same short plan
++  ablation_unigram) mode=unigram; short=1 ;;  # previous token masked, same short plan
++  *) echo "$usage" >&2; exit 2 ;;
++esac
++shift
++export SEED="${SEED:-1337}"
++export NGRAM_MODE="$mode" NGRAM_BUCKETS=131072 NGRAM_DIM=64
++export OUT_DIR="${OUT_DIR:-runs/track_b/${arm}_seed${SEED}}"
++export DATA_DIR="${DATA_DIR:-data/ultrafineweb_3b}"
++# The data schedule (which batches are read, and when the mixture changes) is the
++# reference one for every arm.
++export STAGE1_TOKENS=2100000000 DECAY_TOKENS=900000000
++export MIX_START_TOKENS=1500000000 WARMUP_TOKENS=10000000
++# Same target and save policy for every arm (docs/PROTOCOL.md).
++export TARGET_LOSS=3.0081611946225166
++unset TRAIN_TOKENS LR_DECAY_START_TOKENS
++if (( short )); then
++  # Pre-registered short plan: 16,500 updates = 2,703,360,000 tokens, with the
++  # reference 70/30 split: cooldown from update 11,550 = 1,892,352,000 tokens.
++  export TRAIN_TOKENS=2703360000 LR_DECAY_START_TOKENS=1892352000
++fi
++echo "arm=$arm ngram=$NGRAM_MODE train_tokens=${TRAIN_TOKENS:-reference} seed=$SEED data=$DATA_DIR out=$OUT_DIR"
++exec bash scripts/train.sh "$@"
+diff --git a/scripts/train.sh b/scripts/train.sh
+index f0a215a..8478d4c 100644
+--- a/scripts/train.sh
++++ b/scripts/train.sh
+@@ -10,6 +10,18 @@ stage1_tokens="${STAGE1_TOKENS:-2100000000}"
+ decay_tokens="${DECAY_TOKENS:-900000000}"
+ mix_start_tokens="${MIX_START_TOKENS:-1500000000}"
+ warmup_tokens="${WARMUP_TOKENS:-10000000}"
++# Experiment settings. The defaults reproduce the unchanged reference recipe.
++ngram_mode="${NGRAM_MODE:-off}"
++ngram_buckets="${NGRAM_BUCKETS:-131072}"
++ngram_dim="${NGRAM_DIM:-64}"
++seed="${SEED:-1337}"
++# Track B: shorter LR plan on the same data, and the target checkpoint. Unset = reference.
++plan_args=()
++if [[ -n "${TRAIN_TOKENS:-}" ]]; then plan_args+=(--train-tokens "$TRAIN_TOKENS"); fi
++if [[ -n "${LR_DECAY_START_TOKENS:-}" ]]; then
++  plan_args+=(--lr-decay-start-tokens "$LR_DECAY_START_TOKENS")
++fi
++if [[ -n "${TARGET_LOSS:-}" ]]; then plan_args+=(--target-loss "$TARGET_LOSS"); fi
+ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+ export TORCHINDUCTOR_COMPILE_THREADS="${TORCHINDUCTOR_COMPILE_THREADS:-4}"
+ export PYTHONUNBUFFERED=1
+@@ -67,6 +79,8 @@ printf '%s\n' training >"$out_dir/status"
+   --attn flash --loss-backend liger --dtype bf16 \
+   --sampled-softmax pr360 --full-softmax-at-decay \
+   --compile --compile-mode max-autotune-no-cudagraphs \
+-  --log-interval 10 --eval-interval 250 --eval-sequences 128 --save-interval 1000 --seed 1337 \
++  --log-interval 10 --eval-interval 250 --eval-sequences 128 --save-interval 1000 --seed "$seed" \
++  --ngram-mode "$ngram_mode" --ngram-buckets "$ngram_buckets" --ngram-dim "$ngram_dim" \
++  ${plan_args[@]+"${plan_args[@]}"} \
+   "$@" 2>&1 | tee -a "$out_dir/train.log"
+ printf '%s\n' complete >"$out_dir/status"
+diff --git a/tests/test_ngram.py b/tests/test_ngram.py
+new file mode 100644
+index 0000000..a7dd5d2
+--- /dev/null
++++ b/tests/test_ngram.py
+@@ -0,0 +1,392 @@
++"""Correctness checks for the causal hashed n-gram feature (CPU only)."""
++import argparse
++from dataclasses import asdict
++from pathlib import Path
++import sys
++import tempfile
++import unittest
++
++import numpy as np
++import torch
++import torch.nn.functional as F
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++import train
++from inference import KVGenerator
++from model import NGRAM_HASH_MULTIPLIER, MiniPLE, MiniPLEConfig, ngram_bucket_ids
++from muon import MuonAdamW
++from sampled_softmax import CandidateBuilder
++
++REFERENCE_PARAMETERS = 146_496_016
++NGRAM_PARAMETERS = 131_072 * 64 + 64 + 64 * 640  # table + RMSNorm + projection
++VOCAB, BOS = 32, 0
++
++
++def tiny(mode, **changes):
++    values = dict(
++        vocab_size=VOCAB, max_seq_len=16, n_layers=3, d_model=16, d_ff=32,
++        n_heads=2, n_kv_heads=1, head_dim=8, local_window=4, attention_pattern="GGL",
++        ple_dim=4, attn_backend="sdpa", loss_backend="chunked",
++        ngram_mode=mode, ngram_buckets=256, ngram_dim=4, ngram_bos_id=BOS,
++    )
++    values.update(changes)
++    return MiniPLEConfig(**values)
++
++
++def build(mode, seed=1337, **changes):
++    torch.manual_seed(seed)
++    return MiniPLE(tiny(mode, **changes))
++
++
++def activate(model, seed=7):
++    """Give every zero-initialized path weight so that a dependency becomes visible."""
++    generator = torch.Generator().manual_seed(seed)
++    with torch.no_grad():
++        for parameter in model.parameters():
++            if parameter.ndim == 2 and not parameter.any():
++                parameter.normal_(0.0, 0.2, generator=generator)
++    return model
++
++
++def tokens(seed, batch=2, length=16, low=1):
++    generator = torch.Generator().manual_seed(seed)
++    return torch.randint(low, VOCAB, (batch, length), generator=generator)
++
++
++def ids(input_ids, mode="bigram", previous=None):
++    return ngram_bucket_ids(input_ids, previous, VOCAB, 256, BOS, mode)
++
++
++class ParameterInventoryTests(unittest.TestCase):
++    def count(self, mode):
++        with torch.device("meta"):
++            return MiniPLE(MiniPLEConfig(ngram_mode=mode)).num_parameters()
++
++    def test_default_configuration_is_the_unchanged_reference(self):
++        self.assertEqual(MiniPLEConfig().ngram_mode, "off")
++        self.assertEqual(self.count("off"), REFERENCE_PARAMETERS)
++
++    def test_candidate_and_ablation_have_identical_in_band_counts(self):
++        expected = REFERENCE_PARAMETERS + NGRAM_PARAMETERS
++        self.assertEqual(expected, 154_925_648)
++        for mode in ("bigram", "unigram"):
++            self.assertEqual(self.count(mode), expected)
++        train.check_parameter_band(expected)
++
++    def test_band_rejects_an_oversized_table(self):
++        with torch.device("meta"):
++            model = MiniPLE(MiniPLEConfig(ngram_mode="bigram", ngram_buckets=262_144))
++        with self.assertRaisesRegex(ValueError, "outside the course band"):
++            train.check_parameter_band(model.num_parameters())
++
++
++class PairedInitializationTests(unittest.TestCase):
++    def test_shared_tensors_rng_state_and_outputs_match_the_control(self):
++        control = build("off")
++        control_rng = torch.get_rng_state()
++        for mode in ("bigram", "unigram"):
++            with self.subTest(mode=mode):
++                model = build(mode)
++                self.assertTrue(torch.equal(torch.get_rng_state(), control_rng))
++                state = model.state_dict()
++                for name, value in control.state_dict().items():
++                    self.assertTrue(torch.equal(value, state[name]), name)
++                self.assertEqual(
++                    sorted(set(state) - set(control.state_dict())),
++                    ["ngram.norm.weight", "ngram.proj.weight", "ngram.table.weight"])
++                x = tokens(1)
++                with torch.no_grad():
++                    expected = control(x, return_logits=True)["logits"]
++                    actual = model(x, return_logits=True)["logits"]
++                self.assertTrue(torch.equal(expected, actual))
++
++    def test_candidate_and_ablation_start_from_identical_tensors(self):
++        first, second = build("bigram").state_dict(), build("unigram").state_dict()
++        self.assertEqual(first.keys(), second.keys())
++        for name in first:
++            self.assertTrue(torch.equal(first[name], second[name]), name)
++
++    def test_feature_is_connected_once_the_projection_is_nonzero(self):
++        model = activate(build("bigram"))
++        x = tokens(2)
++        with torch.no_grad():
++            with_feature = model(x, return_logits=True)["logits"]
++            model.ngram.proj.weight.zero_()
++            without = model(x, return_logits=True)["logits"]
++        self.assertFalse(torch.allclose(with_feature, without))
++
++
++class CausalityTests(unittest.TestCase):
++    def test_future_tokens_never_change_earlier_logits(self):
++        for mode in ("bigram", "unigram"):
++            model = activate(build(mode)).eval()
++            x = tokens(3)
++            for cut in (1, 5, 11, 15):
++                with self.subTest(mode=mode, cut=cut):
++                    y = x.clone()
++                    y[:, cut:] = (y[:, cut:] - 1 + 7) % (VOCAB - 1) + 1
++                    self.assertTrue((y[:, cut:] != x[:, cut:]).all())
++                    with torch.no_grad():
++                        a = model(x, return_logits=True)["logits"]
++                        b = model(y, return_logits=True)["logits"]
++                    torch.testing.assert_close(a[:, :cut], b[:, :cut], rtol=0, atol=1e-6)
++                    self.assertFalse(torch.allclose(a[:, cut:], b[:, cut:]))
++
++    def test_bucket_at_t_reads_only_t_minus_1_and_t(self):
++        x = tokens(4)
++        base = ids(x)
++        for changed in range(x.size(1)):
++            y = x.clone()
++            y[:, changed] = (y[:, changed] % (VOCAB - 1)) + 1
++            differs = (ids(y) != base).any(dim=0).nonzero().flatten().tolist()
++            allowed = {changed, changed + 1} & set(range(x.size(1)))
++            self.assertTrue(set(differs) <= allowed, (changed, differs))
++            self.assertIn(changed, differs)
++
++
++class MechanismTests(unittest.TestCase):
++    """The candidate sees the previous token; the ablation must not."""
++
++    def test_only_the_bigram_arm_depends_on_the_previous_token(self):
++        x = torch.tensor([[5, 9, 3], [6, 9, 3]])
++        self.assertNotEqual(ids(x)[0, 1].item(), ids(x)[1, 1].item())
++        self.assertEqual(ids(x)[0, 2].item(), ids(x)[1, 2].item())
++        unigram = ids(x, "unigram")
++        self.assertEqual(unigram[0, 1].item(), unigram[1, 1].item())
++
++    def test_unigram_bucket_is_a_function_of_the_current_token_alone(self):
++        x = tokens(5, batch=8)
++        unigram = ids(x, "unigram")
++        table = {}
++        for token, bucket in zip(x.flatten().tolist(), unigram.flatten().tolist()):
++            self.assertEqual(table.setdefault(token, bucket), bucket)
++        # A supplied previous token must be ignored by the ablation.
++        self.assertTrue(torch.equal(ids(x, "unigram", torch.full((8, 1), 3)), unigram))
++
++    def test_document_start_hides_the_preceding_document(self):
++        x = torch.tensor([[5, BOS, 3], [6, BOS, 3]])
++        result = ids(x)
++        self.assertEqual(result[0, 1].item(), result[1, 1].item())
++        # The token after BOS keeps "start of document" as its context.
++        self.assertEqual(result[0, 2].item(), result[1, 2].item())
++        self.assertNotEqual(result[0, 2].item(), ids(torch.tensor([[7, 3]]))[0, 1].item())
++        # The first row position means the same "no previous token".
++        self.assertEqual(ids(torch.tensor([[BOS]]))[0, 0].item(), result[0, 1].item())
++
++    def test_chunked_decoding_matches_the_full_sequence(self):
++        x = tokens(6, low=0)
++        full = ids(x)
++        for split in (1, 7, 15):
++            joined = torch.cat((ids(x[:, :split]),
++                                ids(x[:, split:], previous=x[:, split - 1:split])), dim=1)
++            self.assertTrue(torch.equal(joined, full), split)
++
++
++class PremiseTests(unittest.TestCase):
++    """The hypothesis rests on this property of the reference architecture."""
++
++    def first_block_output(self, mode, input_ids):
++        model = activate(build(mode)).eval()
++        captured = []
++        handle = model.blocks[0].register_forward_hook(
++            lambda module, inputs, output: captured.append(output))
++        with torch.no_grad():
++            model(input_ids, return_logits=True)
++        handle.remove()
++        return captured[0][:, -1]
++
++    def test_first_global_nope_block_cannot_tell_which_token_came_last(self):
++        # Same current token, same set of earlier tokens, different order.
++        first = torch.tensor([[3, 4, 5, 6, 7]])
++        swapped = torch.tensor([[3, 4, 6, 5, 7]])
++        torch.testing.assert_close(self.first_block_output("off", first),
++                                   self.first_block_output("off", swapped))
++        torch.testing.assert_close(self.first_block_output("unigram", first),
++                                   self.first_block_output("unigram", swapped))
++        self.assertFalse(torch.allclose(self.first_block_output("bigram", first),
++                                        self.first_block_output("bigram", swapped)))
++
++
++class HashTests(unittest.TestCase):
++    def test_int64_arithmetic_matches_unbounded_integers(self):
++        vocab, buckets = 32_768, 131_072
++        pairs = [(0, 0), (32_767, 32_767), (32_768, 32_767), (12_345, 678), (1, 32_758)]
++        x = torch.tensor([[current] for _, current in pairs])
++        previous = torch.tensor([[prior] for prior, _ in pairs])
++        actual = ngram_bucket_ids(x, previous, vocab, buckets, 32_759).flatten().tolist()
++        expected = [(((p * (vocab + 1) + c) * NGRAM_HASH_MULTIPLIER) % 2**32) >> (32 - 17)
++                    for p, c in pairs]
++        self.assertEqual(actual, expected)
++
++    def test_buckets_are_in_range_and_evenly_loaded(self):
++        generator = torch.Generator().manual_seed(1)
++        x = torch.randint(0, 32_759, (1, 2_000_000), generator=generator)
++        result = ngram_bucket_ids(x, None, 32_768, 131_072, 32_759)
++        self.assertGreaterEqual(result.min().item(), 0)
++        self.assertLess(result.max().item(), 131_072)
++        load = torch.bincount(result.flatten(), minlength=131_072).float()
++        # About 15 random pairs per bucket: a Poisson-like spread, no hot spots.
++        self.assertLess((load == 0).float().mean().item(), 0.001)
++        self.assertLess(load.max().item(), 3.0 * load.mean().item())
++        self.assertAlmostEqual((load.var() / load.mean()).item(), 1.0, delta=0.15)
++
++
++class TrainingPathTests(unittest.TestCase):
++    def test_gradients_reach_the_projection_then_the_table(self):
++        model = build("bigram")
++        optimizer = MuonAdamW(model, lr=1e-2, muon_lr=1e-2, weight_decay=0.1, betas=(0.9, 0.95))
++        x, y = tokens(8), tokens(9)
++        model(x, y).backward()
++        self.assertGreater(model.ngram.proj.weight.grad.abs().sum().item(), 0)
++        # Zero projection at step 0 blocks the table gradient, as designed.
++        self.assertEqual(model.ngram.table.weight.grad.abs().sum().item(), 0)
++        optimizer.step()
++        optimizer.zero_grad(set_to_none=True)
++        model(x, y).backward()
++        self.assertGreater(model.ngram.table.weight.grad.abs().sum().item(), 0)
++
++    def test_optimizer_groups_place_each_new_tensor_once(self):
++        model = build("bigram")
++        optimizer = MuonAdamW(model, lr=1e-3, muon_lr=1e-3, weight_decay=0.1, betas=(0.9, 0.95))
++        muon, adamw = (group["param_names"] for group in optimizer.param_groups)
++        self.assertIn("ngram.proj.weight", muon)
++        self.assertIn("ngram.table.weight", adamw)
++        self.assertIn("ngram.norm.weight", adamw)
++        self.assertEqual(len(muon) + len(adamw), len(list(model.parameters())))
++
++    def test_validation_loss_is_the_direct_full_vocabulary_next_token_ce(self):
++        model = activate(build("bigram", max_seq_len=8))
++        stream = np.random.default_rng(3).integers(0, VOCAB, 33).astype(np.uint16)
++        x = torch.from_numpy(stream[:32].astype(np.int64)).reshape(4, 8)
++        y = torch.from_numpy(stream[1:33].astype(np.int64)).reshape(4, 8)
++        with torch.no_grad():
++            logits = model(x, return_logits=True)["logits"]
++            direct = F.cross_entropy(logits.reshape(-1, VOCAB), y.reshape(-1)).item()
++        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
++            path = Path(directory) / "val.bin"
++            stream.tofile(path)
++            for batch in (1, 3, 4):
++                loader = train.MemmapTokenLoader(path, batch, 8, torch.device("cpu"), seed=1)
++                value = train.evaluate(model, loader, 4, torch.device("cpu"), torch.float32)
++                self.assertAlmostEqual(value, direct, places=5)
++                del loader
++
++    def test_sampled_softmax_with_the_whole_vocabulary_equals_full_softmax(self):
++        model = activate(build("bigram"))
++        x, y = tokens(10), tokens(11)
++        candidates = torch.arange(VOCAB)
++        torch.testing.assert_close(
++            model(x, y, sampled_candidates=candidates, sampled_targets=y), model(x, y))
++        builder = CandidateBuilder(VOCAB, candidate_counts=(16, 24), negative_stride=5)
++        chosen, positions, count = builder.build(24, y.numpy())
++        self.assertEqual(count, 24)
++        loss = model(x, y, sampled_candidates=torch.from_numpy(chosen),
++                     sampled_targets=torch.from_numpy(positions))
++        self.assertTrue(torch.isfinite(loss))
++
++
++class SerializationTests(unittest.TestCase):
++    def test_config_and_weights_round_trip(self):
++        model = activate(build("bigram"))
++        restored = MiniPLE(MiniPLEConfig.from_checkpoint(asdict(model.cfg)))
++        restored.load_state_dict(model.state_dict(), strict=True)
++        x, y = tokens(12), tokens(13)
++        self.assertEqual(model(x, y).item(), restored(x, y).item())
++
++    def test_checkpoint_without_ngram_fields_loads_as_the_reference(self):
++        legacy = {name: value for name, value in asdict(MiniPLEConfig()).items()
++                  if not name.startswith("ngram_")}
++        self.assertEqual(MiniPLEConfig.from_checkpoint(legacy).ngram_mode, "off")
++
++    def test_historical_baseline_metrics_config_is_still_accepted(self):
++        import json
++        first = (ROOT / "baselines/3b/metrics.jsonl").read_text(encoding="utf-8").splitlines()
++        start = next(record for record in map(json.loads, first) if record["event"] == "start")
++        self.assertEqual(MiniPLEConfig.from_checkpoint(start["model_config"]).ngram_mode, "off")
++
++    def test_invalid_settings_are_rejected(self):
++        for changes in ({"ngram_buckets": 100}, {"ngram_buckets": 1}, {"ngram_dim": 0},
++                        {"ngram_bos_id": VOCAB}):
++            with self.subTest(changes=changes), self.assertRaises(ValueError):
++                MiniPLE(tiny("bigram", **changes))
++        with self.assertRaises(ValueError):
++            MiniPLE(tiny("trigram"))
++        # A reference model does not care about unused n-gram settings.
++        MiniPLE(tiny("off", ngram_buckets=100))
++
++    def test_resume_must_name_the_checkpoint_architecture(self):
++        args = argparse.Namespace(ngram_mode="bigram", ngram_buckets=256, ngram_dim=4)
++        train.check_resume_ngram(tiny("bigram"), args)
++        for changed in ({"ngram_mode": "unigram"}, {"ngram_buckets": 512}, {"ngram_dim": 8}):
++            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "mismatch"):
++                train.check_resume_ngram(tiny("bigram"), argparse.Namespace(**{**vars(args), **changed}))
++        train.check_resume_ngram(tiny("off"), argparse.Namespace(
++            ngram_mode="off", ngram_buckets=1, ngram_dim=1))
++
++    def test_command_line_defaults_to_the_reference(self):
++        original = sys.argv
++        try:
++            sys.argv = ["train.py", "--data-dir", "unused"]
++            args = train.parse_args()
++        finally:
++            sys.argv = original
++        self.assertEqual((args.ngram_mode, args.ngram_buckets, args.ngram_dim),
++                         ("off", 131_072, 64))
++        # The launcher's literal defaults and the model's must stay in step.
++        self.assertEqual((MiniPLEConfig.ngram_buckets, MiniPLEConfig.ngram_dim),
++                         (args.ngram_buckets, args.ngram_dim))
++
++
++class CachedGenerationPlumbingTests(unittest.TestCase):
++    """KVGenerator needs CUDA to run kernels; here only its token bookkeeping runs."""
++
++    def run_generator(self, uses_ngram):
++        calls = []
++
++        def forward(chunk, cache, lengths, *previous):
++            calls.append((chunk.clone(), previous[0].clone() if previous else None))
++            logits = torch.zeros(chunk.size(0), VOCAB)
++            logits[torch.arange(chunk.size(0)), (chunk[:, -1] + 1) % VOCAB] = 1.0
++            return logits
++
++        class Model:
++            cfg = tiny("bigram" if uses_ngram else "off")
++            forward_cached = staticmethod(forward)
++
++        generator = object.__new__(KVGenerator)
++        generator.model = Model()
++        generator.batch_size, generator.temperature = 1, 0
++        generator.prefill_chunk_size = 3
++        generator.uses_ngram = uses_ngram
++        generator.token = torch.zeros((1, 1), dtype=torch.long)
++        generator.previous = torch.full((1, 1), 99)
++        generator.lengths = torch.zeros(1, dtype=torch.int32)
++        generator.cache, generator.graph, generator.prepared = [], None, True
++        generator.decode = forward
++        prompt = torch.tensor([[4, 5, 6, 7, 8]])
++        output = generator.generate(prompt, 4)
++        return prompt, output, calls
++
++    def test_every_chunk_receives_the_token_before_it(self):
++        prompt, output, calls = self.run_generator(True)
++        self.assertEqual(output.tolist(), [[9, 10, 11, 12]])
++        stream = torch.cat((prompt, output), dim=1)[0].tolist()
++        position = 0
++        for chunk, previous in calls:
++            self.assertEqual(chunk[0].tolist(), stream[position:position + chunk.size(1)])
++            expected = VOCAB if position == 0 else stream[position - 1]
++            self.assertEqual(previous.item(), expected, position)
++            position += chunk.size(1)
++        # A second request must not inherit the previous request's last token.
++        self.assertEqual(calls[0][1].item(), VOCAB)
++
++    def test_reference_model_keeps_the_original_call_signature(self):
++        _, output, calls = self.run_generator(False)
++        self.assertEqual(output.tolist(), [[9, 10, 11, 12]])
++        self.assertTrue(all(previous is None for _, previous in calls))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_track_b_launchers.py b/tests/test_track_b_launchers.py
+new file mode 100644
+index 0000000..1815788
+--- /dev/null
++++ b/tests/test_track_b_launchers.py
+@@ -0,0 +1,156 @@
++"""Run the Track B shell launchers with inert stand-ins for Python and the GPU."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "experiments/track_b"))
++from runlog import (SHORT_DECAY_START_TOKENS, SHORT_TRAIN_TOKENS,  # noqa: E402
++                    TARGET_CE)
++
++
++def find_bash():
++    if os.name != "nt":
++        return shutil.which("bash")
++    # The WSL launcher in System32 is not usable here; prefer Git for Windows.
++    for base in (os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
++        for candidate in ("Git/bin/bash.exe", "Programs/Git/bin/bash.exe"):
++            if base and (Path(base) / candidate).is_file():
++                return str(Path(base) / candidate)
++    return None
++
++
++BASH = find_bash()
++MOCKS = {
++    # Logs its arguments; no interpreter path in the shebang, so any location works.
++    # A "training" call leaves the target checkpoint that the GPU pilot expects.
++    "python": ('#!/bin/bash\necho "$*" >>"$CALL_LOG"\n'
++               'if [[ "$*" == *train.py* && "$*" == *--out-dir* ]]; then\n'
++               '  while (( $# )); do [[ "$1" == --out-dir ]] && touch "$2/target_reached.pt"; shift; done\n'
++               'fi\n'),
++    "nvidia-smi": '#!/bin/bash\nif [[ "$*" == *"--query-gpu=uuid"* ]]; then echo GPU-MOCK; fi\n',
++    "flock": "#!/bin/bash\nexit 0\n",
++}
++ARMS = ("control", "candidate", "ablation", "ablation_unigram")
++
++
++@unittest.skipUnless(BASH, "bash is not available")
++class LauncherTests(unittest.TestCase):
++    def setUp(self):
++        self.directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
++        self.addCleanup(self.directory.cleanup)
++        self.root = Path(self.directory.name)
++        (self.root / "scripts").mkdir()
++        for name in ("train.sh", "run_track_b.sh", "gpu_pilot_track_b.sh"):
++            shutil.copy2(ROOT / "scripts" / name, self.root / "scripts" / name)
++        bindir = self.root / ".venv/bin"
++        bindir.mkdir(parents=True)
++        for name, text in MOCKS.items():
++            (bindir / name).write_text(text, encoding="utf-8", newline="\n")
++            (bindir / name).chmod(0o755)
++        reference = self.root / "baselines/validation"
++        reference.mkdir(parents=True)
++        for name in ("val_l2.bin", "tokenizer.json"):
++            (reference / name).touch()
++        (self.root / "data/ultrafineweb_3b").mkdir(parents=True)
++        (self.root / "data/ultrafineweb_3b/metadata.json").write_text("{}", encoding="utf-8")
++        self.log = self.root / "calls.log"
++        environment = {key: value for key, value in os.environ.items() if key not in {
++            "PYTHON", "OUT_DIR", "DATA_DIR", "STAGE1_TOKENS", "DECAY_TOKENS", "MIX_START_TOKENS",
++            "WARMUP_TOKENS", "GPU_ID", "SEED", "NGRAM_MODE", "NGRAM_BUCKETS", "NGRAM_DIM",
++            "TRAIN_TOKENS", "LR_DECAY_START_TOKENS", "TARGET_LOSS"}}
++        environment["PATH"] = str(bindir) + os.pathsep + environment["PATH"]
++        environment["CALL_LOG"] = self.log.as_posix()
++        self.environment = environment
++
++    def run_script(self, script, *arguments, **extra):
++        return subprocess.run(
++            [BASH, (self.root / "scripts" / script).as_posix(), *arguments],
++            env={**self.environment, **extra}, capture_output=True, text=True,
++            encoding="utf-8", errors="replace", timeout=120)
++
++    def training_calls(self):
++        calls = [line.split() for line in self.log.read_text(encoding="utf-8").splitlines()]
++        return [call for call in calls if "train.py" in call and "--validate-data-only" not in call]
++
++    def flag(self, call, name):
++        return call[call.index(name) + 1] if name in call else None
++
++    def arm_calls(self, **extra):
++        for arm in ARMS:
++            result = self.run_script("run_track_b.sh", arm, **extra)
++            self.assertEqual(result.returncode, 0, result.stderr)
++        return dict(zip(ARMS, self.training_calls()))
++
++    def test_arms_match_the_preregistered_plan(self):
++        calls = self.arm_calls()
++        self.assertEqual([self.flag(calls[arm], "--ngram-mode") for arm in ARMS],
++                         ["off", "bigram", "off", "unigram"])
++        self.assertIsNone(self.flag(calls["control"], "--train-tokens"))
++        self.assertIsNone(self.flag(calls["control"], "--lr-decay-start-tokens"))
++        for arm in ARMS[1:]:
++            self.assertEqual(self.flag(calls[arm], "--train-tokens"), str(SHORT_TRAIN_TOKENS))
++            self.assertEqual(self.flag(calls[arm], "--lr-decay-start-tokens"),
++                             str(SHORT_DECAY_START_TOKENS))
++        shared = {
++            "--target-loss": repr(TARGET_CE), "--stage1-tokens": "2100000000",
++            "--decay-tokens": "900000000", "--mix-start-tokens": "1500000000",
++            "--warmup-tokens": "10000000", "--micro-batch": "20", "--grad-accum": "4",
++            "--seq-len": "2048", "--eval-interval": "250", "--eval-sequences": "128",
++            "--ngram-buckets": "131072", "--ngram-dim": "64", "--seed": "1337"}
++        for arm in ARMS:
++            self.assertEqual(self.flag(calls[arm], "--out-dir"), f"runs/track_b/{arm}_seed1337")
++            for name, value in shared.items():
++                self.assertEqual(self.flag(calls[arm], name), value, (arm, name))
++
++    def test_control_ignores_a_plan_left_in_the_environment(self):
++        result = self.run_script("run_track_b.sh", "control", TRAIN_TOKENS="123",
++                                 LR_DECAY_START_TOKENS="45")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertIsNone(self.flag(self.training_calls()[0], "--train-tokens"))
++
++    def test_standard_launcher_defaults_to_the_reference_recipe(self):
++        result = self.run_script("train.sh")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        call = self.training_calls()[0]
++        self.assertEqual(self.flag(call, "--ngram-mode"), "off")
++        for name in ("--train-tokens", "--lr-decay-start-tokens", "--target-loss"):
++            self.assertNotIn(name, call)
++
++    def test_replicate_seed_gets_its_own_directory(self):
++        result = self.run_script("run_track_b.sh", "candidate", SEED="1338")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        call = self.training_calls()[0]
++        self.assertEqual(self.flag(call, "--seed"), "1338")
++        self.assertEqual(self.flag(call, "--out-dir"), "runs/track_b/candidate_seed1338")
++
++    def test_unknown_arm_is_refused_before_anything_runs(self):
++        result = self.run_script("run_track_b.sh", "bigram")
++        self.assertEqual(result.returncode, 2)
++        self.assertFalse(self.log.exists())
++
++    def test_gpu_pilot_runs_three_short_arms_with_target_saving(self):
++        result = self.run_script("gpu_pilot_track_b.sh")
++        # The stand-in writes no train.log lines, so only the final grep summary may fail.
++        calls = self.training_calls()
++        self.assertEqual([self.flag(call, "--ngram-mode") for call in calls],
++                         ["off", "bigram", "off"], result.stderr)
++        self.assertEqual([self.flag(call, "--train-tokens") for call in calls],
++                         [str(steps * 163_840) for steps in (60, 54, 54)])
++        self.assertEqual([self.flag(call, "--lr-decay-start-tokens") for call in calls],
++                         [str(steps * 163_840) for steps in (40, 38, 38)])
++        for call in calls:
++            self.assertEqual(self.flag(call, "--data-dir"), "data/track_b_gpu_pilot")
++            self.assertEqual(self.flag(call, "--stage1-tokens"), str(40 * 163_840))
++            self.assertEqual(self.flag(call, "--target-loss"), "100")
++        text = self.log.read_text(encoding="utf-8")
++        self.assertIn("make_subset.py", text)
++        self.assertIn("check_cached_generation.py", text)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_track_b_tools.py b/tests/test_track_b_tools.py
+new file mode 100644
+index 0000000..28d5dd2
+--- /dev/null
++++ b/tests/test_track_b_tools.py
+@@ -0,0 +1,262 @@
++"""Checks for the Track B analysis, monitoring and design tools on synthetic logs."""
++import contextlib
++import io
++import json
++from pathlib import Path
++import sys
++import tempfile
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "experiments/track_b"))
++
++import analyze
++import make_subset
++import monitor
++import plot_schedule
++from runlog import REFERENCE_TOKENS, SHORT_TRAIN_TOKENS, TARGET_CE, Run
++
++TPS = 163_840
++FULL, SHORT = (18_310, 12_817), (16_500, 11_550)
++MODES = {"control": "off", "candidate": "bigram", "ablation": "off",
++         "ablation_unigram": "unigram"}
++
++
++def grid(steps):
++    return sorted({*range(250, steps + 1, 250), steps})
++
++
++def write_run(root, arm, crosses_at=None, *, seed=1337, fingerprint="data-a", plan=None,
++              target_policy=TARGET_CE, parameters=None, complete=True, records=None):
++    """A run whose validation CE first meets the target at update ``crosses_at``."""
++    steps, cooldown = plan or (FULL if arm == "control" else SHORT)
++    path = Path(root) / f"{arm}_seed{seed}"
++    path.mkdir(parents=True)
++    schedule = {"data_fingerprint": fingerprint, "micro_batch": 20, "grad_accum": 4,
++                "seq_len": 2048, "tokens_per_step": TPS, "stage1_steps": 12_817,
++                "decay_steps": 5_493, "mix_start_steps": 9_155, "total_steps": 18_310,
++                "warmup_steps": 62, "lr": 6e-4, "sampled_softmax": "pr360",
++                "full_softmax_at_decay": True, "data_mix_patterns": {},
++                "dtype": "torch.bfloat16", "train_steps": steps,
++                "lr_decay_start_step": cooldown}
++    start = {"time_unix": 0.0, "event": "start", "step": 0, "schedule": schedule,
++             "args": {"seed": seed, "lr": 6e-4, "eval_sequences": 128, "eval_interval": 250,
++                      "target_loss": target_policy},
++             "model_config": {"ngram_mode": MODES[arm]},
++             "parameters": parameters or (
++                 154_925_648 if MODES[arm] != "off" else 146_496_016)}
++    if records is None:
++        def loss(step):
++            reference = crosses_at if crosses_at is not None else steps + 600
++            return TARGET_CE + (reference - step) * 1e-5
++        records = [{"time_unix": float(step), "event": "validation", "step": step,
++                    "tokens": step * TPS, "loss": loss(step)} for step in grid(steps)]
++        if complete:
++            records.append({"time_unix": steps + 1.0, "event": "complete", "step": steps})
++    (path / "metrics.jsonl").write_text(
++        "".join(json.dumps(record) + "\n" for record in [start, *records]), encoding="utf-8")
++    return path
++
++
++def point(clock, step, loss):
++    return {"time_unix": clock, "event": "validation", "step": step, "tokens": step * TPS,
++            "loss": loss}
++
++
++def quiet(function, *args):
++    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
++        return function(*args)
++
++
++class DecisionRuleTests(unittest.TestCase):
++    def test_every_branch_of_the_preregistered_table(self):
++        cap = REFERENCE_TOKENS
++        cases = [
++            ((None, None, None), "not_reached"),
++            ((None, 2_900, None), "not_reached"),
++            ((cap, None, None), "reached_not_earlier"),
++            ((2_700, 2_700, None), "reached_not_earlier"),
++            ((2_700, 2_600, None), "reached_not_earlier"),
++            ((2_600, 2_900, 2_600), "earlier_without_the_feature"),
++            ((2_600, None, 2_500), "earlier_without_the_feature"),
++            ((2_600, 2_900, 2_700), "supported"),
++            ((2_600, None, None), "supported"),
++        ]
++        for arguments, expected in cases:
++            with self.subTest(arguments=arguments):
++                self.assertEqual(analyze.decide(*arguments, cap)[0], expected)
++
++
++class RunLogTests(unittest.TestCase):
++    def test_only_scheduled_evaluations_count_and_nothing_is_interpolated(self):
++        with tempfile.TemporaryDirectory() as directory:
++            records = [point(1, 250, TARGET_CE + 0.1), point(2, 300, TARGET_CE - 0.1),
++                       point(3, 500, TARGET_CE + 1e-9), point(4, 750, TARGET_CE)]
++            run = Run(write_run(directory, "candidate", records=records))
++            crossing = run.crossing(TARGET_CE)
++            self.assertEqual(crossing["step"], 750)  # 300 is off the grid, 500 is above
++            self.assertEqual(crossing["consumed_tokens"], 750 * TPS)
++            self.assertEqual(crossing["preceding"]["step"], 500)
++
++    def test_replayed_tokens_are_charged_to_a_later_crossing(self):
++        with tempfile.TemporaryDirectory() as directory:
++            records = [point(10, 250, 3.2), point(20, 500, 3.1),
++                       {"time_unix": 100, "event": "start", "step": 250},
++                       point(110, 500, 3.1), point(120, 750, 3.0)]
++            run = Run(write_run(directory, "candidate", records=records))
++            crossing = run.crossing(TARGET_CE)
++            self.assertEqual(crossing["consumed_tokens"], (750 + 250) * TPS)
++            self.assertEqual(crossing["seconds"], 20 + 20)
++            self.assertEqual(sorted(run.validation), [250, 500, 750])
++
++    def test_a_restart_cannot_move_an_earlier_crossing(self):
++        with tempfile.TemporaryDirectory() as directory:
++            records = [point(10, 250, 3.2), point(20, 500, 3.0),
++                       {"time_unix": 100, "event": "start", "step": 250},
++                       point(110, 500, 3.01), point(120, 750, 3.0)]
++            run = Run(write_run(directory, "candidate", records=records))
++            self.assertEqual(run.crossing(TARGET_CE)["consumed_tokens"], 500 * TPS)
++
++
++class AnalysisTests(unittest.TestCase):
++    def analyze(self, root, paths, *extra):
++        arguments = []
++        for arm, path in paths.items():
++            arguments += [f"--{arm.replace('_', '-')}", str(path)]
++        return quiet(analyze.main, [*arguments, "--out", str(Path(root) / "out"), *extra])
++
++    def make(self, root, crossings, **changes):
++        return {arm: write_run(root, arm, step, **changes.get(arm, {}))
++                for arm, step in crossings.items()}
++
++    def test_supported_result_with_outputs(self):
++        with tempfile.TemporaryDirectory() as directory:
++            paths = self.make(directory, {"control": 18_310, "candidate": 16_000,
++                                          "ablation": None, "ablation_unigram": 16_500})
++            summary = self.analyze(directory, paths)
++            self.assertEqual(summary["overall_verdict"], "supported")
++            self.assertIn("single seed", summary["strength"])
++            rows = {row["arm"]: row for row in summary["runs"]}
++            self.assertEqual(rows["candidate"]["tokens_to_target"], 16_000 * TPS)
++            self.assertEqual(rows["candidate"]["preceding_tokens"], 15_750 * TPS)
++            self.assertEqual(rows["control"]["tokens_to_target"], REFERENCE_TOKENS)
++            self.assertFalse(rows["ablation"]["target_reached"])
++            self.assertEqual(summary["verdicts"][0]["tokens_saved_vs_control_or_cap"],
++                             (18_310 - 16_000) * TPS)
++            report = (Path(directory) / "out/results.md").read_text(encoding="utf-8")
++            self.assertIn("NOT REACHED", report)
++            for name in ("validation_ce.png", "ce_difference.png", "validation_curves.csv"):
++                self.assertTrue((Path(directory) / "out" / name).is_file(), name)
++
++    def test_negative_outcomes_are_reported_as_such(self):
++        cases = {
++            "not_reached": {"control": 18_310, "candidate": None, "ablation": None},
++            "earlier_without_the_feature": {"control": 18_310, "candidate": 16_250,
++                                            "ablation": 16_000},
++            "reached_not_earlier": {"control": 15_000, "candidate": 16_000, "ablation": None},
++        }
++        for expected, crossings in cases.items():
++            with self.subTest(expected), tempfile.TemporaryDirectory() as directory:
++                summary = self.analyze(directory, self.make(directory, crossings))
++                self.assertEqual(summary["overall_verdict"], expected)
++
++    def test_unfair_comparisons_are_refused(self):
++        crossings = {"control": 18_310, "candidate": 16_000, "ablation": None}
++        problems = {
++            "different data": dict(candidate=dict(fingerprint="data-b")),
++            "different seed": dict(candidate=dict(seed=1338)),
++            "different save policy": dict(control=dict(target_policy=None)),
++            "control on a short plan": dict(control=dict(plan=SHORT)),
++            "ablation on another plan": dict(ablation=dict(plan=(16_000, 11_200))),
++            "unregistered plan": dict(candidate=dict(plan=(16_000, 11_200)),
++                                      ablation=dict(plan=(16_000, 11_200))),
++            "bigger ablation model": dict(ablation=dict(parameters=150_000_000)),
++        }
++        for label, changes in problems.items():
++            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
++                with self.assertRaises(SystemExit):
++                    self.analyze(directory, self.make(directory, crossings, **changes))
++
++    def test_unfinished_runs_count_only_after_a_crossing(self):
++        crossings = {"control": 18_310, "candidate": 16_000, "ablation": None}
++        with tempfile.TemporaryDirectory() as directory:
++            paths = self.make(directory, crossings, candidate=dict(complete=False))
++            self.assertEqual(self.analyze(directory, paths)["overall_verdict"], "supported")
++        with tempfile.TemporaryDirectory() as directory:
++            paths = self.make(directory, crossings, ablation=dict(complete=False))
++            with self.assertRaises(SystemExit):
++                self.analyze(directory, paths)
++
++    def test_pilot_target_comes_from_the_control_and_is_labelled(self):
++        with tempfile.TemporaryDirectory() as directory:
++            paths = self.make(directory, {"control": 18_310, "candidate": 16_000,
++                                          "ablation": None},
++                              candidate=dict(target_policy=None))
++            summary = self.analyze(directory, paths, "--pilot")
++            self.assertEqual(summary["kind"], "pilot")
++            self.assertEqual({row["target"] for row in summary["runs"]}, {TARGET_CE})
++            report = (Path(directory) / "out/results.md").read_text(encoding="utf-8")
++            self.assertIn("NOT a Track B result", report)
++
++
++class DesignTests(unittest.TestCase):
++    def test_reference_plan_matches_the_documented_baseline(self):
++        report = plot_schedule.describe()
++        reference, short = report["reference"], report["short"]
++        # docs/BASELINE.md: 62 warmup, mix at 9,155, cooldown at 12,817, 18,310 updates,
++        # P=10,240 for updates 1-10,437, 14,336 to 12,817, then the full vocabulary.
++        self.assertEqual((reference["updates"], reference["warmup_updates"],
++                          reference["data_mix_start_update"],
++                          reference["cooldown_start_update"]), (18_310, 62, 9_155, 12_817))
++        self.assertEqual(reference["sampled_softmax"], [
++            {"from_update": 0, "candidates": 10_240},
++            {"from_update": 10_437, "candidates": 14_336},
++            {"from_update": 12_817, "candidates": 32_768}])
++        self.assertEqual((short["tokens"], short["updates"], short["cooldown_start_update"]),
++                         (SHORT_TRAIN_TOKENS, 16_500, 11_550))
++        self.assertAlmostEqual(short["cooldown_fraction"], 0.3)
++        self.assertAlmostEqual(reference["cooldown_fraction"], 0.3, places=3)
++        self.assertEqual(short["data_50_25_25_start_update"], 12_817)
++        self.assertEqual(short["updates"] % 250, 0)
++
++
++class SubsetTests(unittest.TestCase):
++    def test_required_tokens_follow_the_trainer_mixture_accounting(self):
++        required = make_subset.required_tokens(20, 40, 20, 20, 2048, 4)
++        row = 20 * 2048
++        # 80 stable microbatches (60/10/10) and 80 cooldown ones (40/20/20).
++        self.assertEqual(required, {"stage1_l2.bin": 20 * 4 * row + 1,
++                                    "decay_l2.bin": 100 * row + 1,
++                                    "decay_l3_qa.bin": 30 * row + 1,
++                                    "decay_l3_style.bin": 30 * row + 1})
++
++    def test_incomplete_mixture_cycles_are_rejected(self):
++        with self.assertRaisesRegex(ValueError, "mixture cycles"):
++            make_subset.required_tokens(1, 4, 3, 1, 8, 1)
++        with self.assertRaises(ValueError):
++            make_subset.required_tokens(5, 4, 4, 1, 8, 8)
++
++
++class MonitorTests(unittest.TestCase):
++    def test_progress_document_and_history_have_no_duplicates(self):
++        with tempfile.TemporaryDirectory() as directory:
++            paths = [write_run(directory, "candidate", 16_000),
++                     write_run(directory, "ablation", None)]
++            out = Path(directory) / "PROGRESS.md"
++            arguments = [*map(str, paths), str(Path(directory) / "missing"), "--out", str(out)]
++            quiet(monitor.main, arguments)
++            quiet(monitor.main, arguments)
++            text = out.read_text(encoding="utf-8")
++            self.assertIn(f"YES at {16_000 * TPS:,}", text)
++            self.assertIn("NOT REACHED", text)
++            self.assertIn("not started", text)
++            # candidate − ablation at the last step: (16000 − 17100) × 1e-5
++            self.assertIn("-0.0110", text)
++            history = (Path(directory) / "PROGRESS_history.md").read_text(encoding="utf-8")
++            self.assertEqual(history.count("candidate_seed1337 step 250:"), 1)
++            self.assertEqual(history.count("candidate_seed1337 TARGET:"), 1)
++            self.assertEqual(history.count("\n- "), 2 * len(grid(16_500)) + 1)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_track_b_training.py b/tests/test_track_b_training.py
+new file mode 100644
+index 0000000..d6e2140
+--- /dev/null
++++ b/tests/test_track_b_training.py
+@@ -0,0 +1,283 @@
++"""End-to-end checks of train.main() for Track B on a tiny model and corpus (CPU).
++
++Only the model size and the frozen-file hashes are replaced; the training loop,
++data loaders, schedules, checkpoints and metrics are the real ones.
++"""
++import contextlib
++from dataclasses import dataclass
++import hashlib
++import io
++import json
++from pathlib import Path
++import sys
++import tempfile
++import unittest
++from unittest.mock import patch
++
++import numpy as np
++import torch
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++sys.path.insert(0, str(ROOT / "experiments/track_b"))
++
++import analyze
++import monitor
++import pilot
++import train
++import validation_reference
++from make_subset import required_tokens
++from model import MiniPLE, MiniPLEConfig
++from runlog import Run
++
++ROW, ACCUM = 8, 4
++MICRO = 2
++STEP = MICRO * ROW * ACCUM  # 64 tokens per update
++MIX, STAGE1, DECAY = 4, 8, 8  # data schedule: 16 updates
++SHORT_STEPS, SHORT_COOLDOWN = 12, 6
++LR = 3e-3
++VALIDATION_ROWS = 4
++VALIDATION_TOKENS = 65
++SHORT = ["--train-tokens", str(SHORT_STEPS * STEP),
++         "--lr-decay-start-tokens", str(SHORT_COOLDOWN * STEP)]
++
++
++@dataclass
++class TinyConfig(MiniPLEConfig):
++    n_layers: int = 3
++    d_model: int = 16
++    d_ff: int = 32
++    n_heads: int = 2
++    n_kv_heads: int = 1
++    head_dim: int = 8
++    local_window: int = 4
++    attention_pattern: str = "GGL"
++    ple_dim: int = 4
++
++
++class TrainingPlanTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
++        cls.root = Path(cls.directory.name)
++        cls.data = cls.root / "data"
++        cls.data.mkdir()
++        rng = np.random.default_rng(0)
++        files = {"val_l2.bin": VALIDATION_TOKENS,
++                 **required_tokens(MIX, STAGE1, DECAY, MICRO, ROW, ACCUM)}
++        for name, count in files.items():
++            rng.integers(1, 200, count).astype(np.uint16).tofile(cls.data / name)
++        tokenizer = b'{"fixture": "tokenizer"}'
++        (cls.data / "tokenizer.json").write_bytes(tokenizer)
++        validation_sha = hashlib.sha256((cls.data / "val_l2.bin").read_bytes()).hexdigest()
++        tokenizer_sha = hashlib.sha256(tokenizer).hexdigest()
++        mixture = {"Ultra-FineWeb L2": 0.75,
++                   "Ultra-FineWeb-L3 English QA Synthetic": 0.125,
++                   "Ultra-FineWeb-L3 English Multi-Style Synthetic": 0.125}
++        meta = {
++            "format_version": 2, "vocab_size": 32768, "bos_token_id": 32759,
++            "packing": {"split_documents_across_output_files": False},
++            "tokenizer": {"local_file": "tokenizer.json", "sha256": tokenizer_sha},
++            "files": files, "mix_start_tokens": MIX * STEP,
++            "curriculum": {"stable_l3_mix": mixture, "decay_l3_mix": {
++                name: (0.5 if "L2" == name.split()[-1] else 0.25) for name in mixture}},
++        }
++        (cls.data / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
++        cls.patches = [
++            patch.object(train, "VALIDATION_TOKENS", VALIDATION_TOKENS),
++            patch.object(validation_reference, "VALIDATION_TOKENS", VALIDATION_TOKENS),
++            patch.object(validation_reference, "VALIDATION_SHA256", validation_sha),
++            patch.object(validation_reference, "TOKENIZER_SHA256", tokenizer_sha),
++            patch.object(train, "MiniPLEConfig", TinyConfig),
++            patch.object(train, "check_parameter_band", lambda parameters: None),
++        ]
++        for item in cls.patches:
++            item.start()
++        cls.reference = cls.train("reference", "--save-interval", str(SHORT_STEPS))
++        cls.short = cls.train("short", *SHORT)
++
++    @classmethod
++    def tearDownClass(cls):
++        for item in reversed(cls.patches):
++            item.stop()
++        cls.directory.cleanup()
++
++    @classmethod
++    def train(cls, name, *extra):
++        out = cls.root / name
++        arguments = [
++            "train.py", "--data-dir", str(cls.data), "--out-dir", str(out), "--device", "cpu",
++            "--dtype", "fp32", "--attn", "sdpa", "--loss-backend", "chunked",
++            "--micro-batch", str(MICRO), "--seq-len", str(ROW), "--grad-accum", str(ACCUM),
++            "--mix-start-tokens", str(MIX * STEP), "--stage1-tokens", str(STAGE1 * STEP),
++            "--decay-tokens", str(DECAY * STEP), "--warmup-tokens", str(2 * STEP),
++            "--lr", str(LR), "--muon-lr", str(LR), "--eval-interval", "2",
++            "--eval-sequences", str(VALIDATION_ROWS), "--log-interval", "1",
++            "--save-interval", "0", "--seed", "1337", *extra,
++        ]
++        with patch.object(sys, "argv", arguments), contextlib.redirect_stdout(io.StringIO()):
++            train.main()
++        return out
++
++    @staticmethod
++    def records(out, event):
++        lines = (out / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
++        return [record for record in map(json.loads, lines) if record["event"] == event]
++
++    def losses(self, out, event="train"):
++        return {record["step"]: record["loss"] for record in self.records(out, event)}
++
++    @staticmethod
++    def checkpoint(path):
++        return torch.load(path, map_location="cpu", weights_only=False)
++
++    def test_default_plan_is_the_reference_schedule(self):
++        out = self.reference
++        for record in self.records(out, "train"):
++            expected = train.wsd_lr(record["step"] - 1, 16, STAGE1, LR, 2)
++            self.assertAlmostEqual(record["lr"], expected, places=12)
++        stages = [record["stage"] for record in self.records(out, "train")]
++        self.assertEqual(stages, ["stable-L2"] * 4 + ["stable-l3_mix_75"] * 4
++                         + ["decay-l3_mix_50"] * 8)
++        self.assertEqual(sorted(self.losses(out, "validation")), list(range(2, 17, 2)))
++        self.assertEqual(self.records(out, "complete")[0]["step"], 16)
++        self.assertFalse((out / "target_reached.pt").exists())
++        self.assertEqual(self.records(out, "target_reached"), [])
++        self.assertEqual(self.checkpoint(out / "stage1_end.pt")["step"], STAGE1 - 1)
++
++    def test_short_plan_stops_early_with_zero_learning_rate(self):
++        out = self.short
++        records = self.records(out, "train")
++        self.assertEqual(records[-1]["step"], SHORT_STEPS)
++        self.assertEqual(records[-1]["lr"], 0.0)
++        self.assertEqual(self.records(out, "complete")[0]["step"], SHORT_STEPS)
++        self.assertEqual(max(self.losses(out, "validation")), SHORT_STEPS)
++        self.assertEqual(self.checkpoint(out / "final_l3_mix.pt")["step"], SHORT_STEPS - 1)
++        self.assertEqual(self.checkpoint(out / "stage1_end.pt")["step"], SHORT_COOLDOWN - 1)
++        # The cooldown moved earlier; the data mixture boundary did not.
++        self.assertEqual([record["stage"] for record in records],
++                         ["stable-L2"] * 4 + ["stable-l3_mix_75"] * 2
++                         + ["decay-l3_mix_75"] * 2 + ["decay-l3_mix_50"] * 4)
++
++    def test_short_plan_reads_an_exact_prefix_of_the_reference_data(self):
++        reference = self.checkpoint(self.reference / "latest.pt")  # after update 12
++        short = self.checkpoint(self.short / "final_l3_mix.pt")    # after update 12
++        self.assertEqual(reference["step"], short["step"])
++        for name in ("stage1", "decay_l2"):
++            self.assertEqual(reference["loader_states"][name]["pos"],
++                             short["loader_states"][name]["pos"], name)
++        left = reference["loader_states"]["decay_l3"]
++        right = short["loader_states"]["decay_l3"]
++        self.assertEqual((left["index"], left["pattern"]), (right["index"], right["pattern"]))
++        for source in ("l2", "qa", "style"):
++            self.assertEqual(left["loaders"][source]["pos"], right["loaders"][source]["pos"])
++        # Identical until the short plan's cooldown (and full softmax) begins.
++        a, b = self.losses(self.reference), self.losses(self.short)
++        self.assertEqual([a[s] for s in range(1, 7)], [b[s] for s in range(1, 7)])
++        self.assertNotEqual(a[7], b[7])
++
++    def test_target_is_saved_at_the_first_scheduled_crossing_only(self):
++        history = self.losses(self.short, "validation")
++        target = history[6]
++        first = min(step for step, value in history.items() if value <= target)
++        out = self.train("target", *SHORT, "--target-loss", repr(target))
++        events = self.records(out, "target_reached")
++        self.assertEqual([event["step"] for event in events], [first])
++        self.assertEqual(events[0]["loss"], history[first])
++        state = self.checkpoint(out / "target_reached.pt")
++        self.assertEqual(state["step"], first - 1)
++        model = MiniPLE(MiniPLEConfig.from_checkpoint(state["model_config"]))
++        model.load_state_dict(state["model"])
++        loader = train.MemmapTokenLoader(self.data / "val_l2.bin", MICRO, ROW,
++                                         torch.device("cpu"), seed=1)
++        value = train.evaluate(model, loader, VALIDATION_ROWS, torch.device("cpu"), torch.float32)
++        self.assertAlmostEqual(value, history[first], places=6)
++        # The target policy does not change training.
++        self.assertEqual(self.losses(out), self.losses(self.short))
++
++    def test_missed_target_saves_nothing(self):
++        out = self.train("missed", *SHORT, "--target-loss", "0.0")
++        self.assertFalse((out / "target_reached.pt").exists())
++        self.assertEqual(self.records(out, "target_reached"), [])
++        self.assertIsNone(Run(out).crossing(0.0))
++
++    def test_resume_keeps_the_first_target_and_continues_identically(self):
++        arguments = [*SHORT, "--target-loss", "100.0", "--save-interval", "8"]
++        out = self.train("resume", *arguments)
++        saved = (out / "target_reached.pt").read_bytes()
++        before = self.losses(out)
++        self.train("resume", *arguments, "--resume", str(out / "latest.pt"))
++        self.assertEqual((out / "target_reached.pt").read_bytes(), saved)
++        self.assertEqual([e["step"] for e in self.records(out, "target_reached")], [2])
++        replayed = [r for r in self.records(out, "train") if r["step"] > 8]
++        self.assertEqual(len(replayed), 2 * (SHORT_STEPS - 8))
++        for record in replayed:
++            self.assertEqual(record["loss"], before[record["step"]])
++        run = Run(out)
++        self.assertEqual(run.replayed_tokens, (SHORT_STEPS - 8) * STEP)
++        self.assertEqual(run.consumed_tokens, SHORT_STEPS * STEP + run.replayed_tokens)
++        self.assertEqual(run.crossing(100.0)["consumed_tokens"], 2 * STEP)
++
++    def test_resume_refuses_a_different_plan_or_target(self):
++        out = self.train("guard", *SHORT, "--target-loss", "100.0", "--save-interval", "8")
++        resume = ["--resume", str(out / "latest.pt")]
++        cases = {
++            "training-plan": ["--train-tokens", str(14 * STEP), "--lr-decay-start-tokens",
++                              str(SHORT_COOLDOWN * STEP), "--target-loss", "100.0"],
++            "target": [*SHORT, "--target-loss", "99.0"],
++        }
++        for message, arguments in cases.items():
++            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
++                self.train("guard", *arguments, *resume)
++        with self.assertRaisesRegex(ValueError, "target"):
++            self.train("guard", *SHORT, *resume)
++
++    def test_fresh_run_refuses_a_leftover_target_checkpoint(self):
++        out = self.root / "leftover"
++        out.mkdir()
++        (out / "target_reached.pt").write_bytes(b"older run")
++        with self.assertRaisesRegex(FileExistsError, "fresh"):
++            self.train("leftover", *SHORT)
++        self.assertEqual((out / "target_reached.pt").read_bytes(), b"older run")
++
++    def test_analysis_and_monitor_accept_real_trainer_logs(self):
++        feature = ["--ngram-mode", "bigram", "--ngram-buckets", "256", "--ngram-dim", "4"]
++        candidate = self.train("analysis_candidate", *SHORT, *feature)
++        out = self.root / "analysis"
++        with contextlib.redirect_stdout(io.StringIO()):
++            summary = analyze.main([
++                "--control", str(self.reference), "--candidate", str(candidate),
++                "--ablation", str(self.short), "--out", str(out), "--pilot"])
++            monitor.main([str(self.reference), str(candidate), str(self.short),
++                          "--out", str(out / "PROGRESS.md")])
++        self.assertEqual(summary["kind"], "pilot")
++        rows = {row["arm"]: row for row in summary["runs"]}
++        self.assertTrue(rows["control"]["target_reached"])  # its own final CE
++        self.assertEqual(rows["candidate"]["planned_tokens"], SHORT_STEPS * STEP)
++        self.assertTrue((out / "validation_ce.png").is_file())
++        self.assertIn("analysis_candidate", (out / "PROGRESS.md").read_text(encoding="utf-8"))
++
++    def test_interrupted_pilot_attempt_is_kept_aside(self):
++        for expected in ("attempt_interrupted1", "attempt_interrupted2"):
++            attempt = self.root / "attempt"
++            attempt.mkdir()
++            (attempt / "metrics.jsonl").write_text(expected, encoding="utf-8")
++            kept = pilot.set_aside(attempt)
++            self.assertEqual(kept.name, expected)
++            self.assertFalse(attempt.exists())
++            self.assertEqual((kept / "metrics.jsonl").read_text(encoding="utf-8"), expected)
++
++    def test_invalid_plans_are_rejected(self):
++        cases = {
++            "within the data schedule": ["--train-tokens", str(17 * STEP)],
++            "not inside": ["--train-tokens", str(6 * STEP)],
++            "Warmup": ["--lr-decay-start-tokens", str(2 * STEP)],
++            "finite": ["--target-loss", "nan"],
++        }
++        for number, (message, arguments) in enumerate(cases.items()):
++            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
++                self.train(f"invalid{number}", *arguments)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/train.py b/train.py
+index 05c24f6..168adf7 100644
+--- a/train.py
++++ b/train.py
+@@ -219,11 +219,80 @@ def parse_args():
+     p.add_argument("--device", default="auto", help="auto, cuda, mps, cpu, cuda:0, ...")
+     p.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
+ 
++    # Causal hashed n-gram input feature (off = reference model).
++    p.add_argument("--ngram-mode", choices=["off", "bigram", "unigram"], default="off",
++                   help="bigram: previous+current token; unigram: same tensors, previous token masked")
++    # Literal defaults: scripts/check_starter.py runs parse_args without the model.
++    p.add_argument("--ngram-buckets", type=int, default=131_072)
++    p.add_argument("--ngram-dim", type=int, default=64)
++
++    # Track B: a shorter learning-rate plan on the unchanged data schedule, and
++    # immediate saving of the first checkpoint that meets the quality target.
++    p.add_argument("--train-tokens", type=int, default=None,
++                   help="Stop after this many tokens and reach zero LR there. Data order and mixture "
++                        "boundaries do not change. Default: the whole data schedule")
++    p.add_argument("--lr-decay-start-tokens", type=int, default=None,
++                   help="Start the LR cooldown (and full softmax) here. Default: the data "
++                        "schedule's --stage1-tokens")
++    p.add_argument("--target-loss", type=float, default=None,
++                   help="Save target_reached.pt at the first scheduled validation with loss <= this")
++
+     p.add_argument("--seed", type=int, default=1337)
+     p.add_argument("--resume", type=Path, default=None)
+     return p.parse_args()
+ 
+ 
++# Course size band: 146,496,016 parameters +/- 10%, inclusive.
++PARAMETER_BAND = (131_846_415, 161_145_617)
++
++
++def check_parameter_band(parameters: int) -> None:
++    low, high = PARAMETER_BAND
++    if not low <= parameters <= high:
++        raise ValueError(
++            f"Model has {parameters:,} parameters, outside the course band {low:,}-{high:,}"
++        )
++
++
++def resolve_training_plan(args, tokens_per_step: int, stage1_steps: int,
++                          total_steps: int) -> tuple[int, int]:
++    """Return (updates to train, first cooldown update) inside the data schedule.
++
++    The data schedule (stage1_steps, total_steps) decides which batches are read;
++    the training plan only decides the learning rate and where to stop, so a
++    shorter plan consumes an exact prefix of the reference data stream.
++    """
++    train_steps = (total_steps if args.train_tokens is None
++                   else args.train_tokens // tokens_per_step)
++    decay_start = (stage1_steps if args.lr_decay_start_tokens is None
++                   else args.lr_decay_start_tokens // tokens_per_step)
++    if not 0 < train_steps <= total_steps:
++        raise ValueError(
++            f"--train-tokens gives {train_steps:,} updates; it must be positive and within the "
++            f"data schedule of {total_steps:,} updates"
++        )
++    if not 0 < decay_start < train_steps:
++        raise ValueError(
++            f"The LR cooldown would start at update {decay_start:,}, which is not inside the "
++            f"{train_steps:,}-update training plan; set --lr-decay-start-tokens"
++        )
++    if args.target_loss is not None and not math.isfinite(args.target_loss):
++        raise ValueError("--target-loss must be a finite number")
++    return train_steps, decay_start
++
++
++def check_resume_ngram(cfg: MiniPLEConfig, args) -> None:
++    """A resumed run must name the same architecture on the command line."""
++    names = ("ngram_mode",) if cfg.ngram_mode == "off" else (
++        "ngram_mode", "ngram_buckets", "ngram_dim")
++    for name in names:
++        if getattr(cfg, name) != getattr(args, name):
++            raise ValueError(
++                f"Resume n-gram mismatch for {name}: checkpoint={getattr(cfg, name)}, "
++                f"current={getattr(args, name)}"
++            )
++
++
+ def choose_device(spec: str) -> torch.device:
+     if spec != "auto":
+         return torch.device(spec)
+@@ -479,6 +548,11 @@ def main():
+         if getattr(args, name) <= 0:
+             raise ValueError(f"--{name.replace('_', '-')} must be positive")
+     args.out_dir.mkdir(parents=True, exist_ok=True)
++    target_path = args.out_dir / "target_reached.pt"
++    # The first qualifying checkpoint is never overwritten, including on resume.
++    target_saved = target_path.exists()
++    if target_saved and args.resume is None:
++        raise FileExistsError(f"{target_path} already exists; use a fresh --out-dir")
+ 
+     random.seed(args.seed)
+     np.random.seed(args.seed)
+@@ -512,8 +586,14 @@ def main():
+         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
+         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
+             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
++        check_resume_ngram(cfg, args)
+     else:
+-        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
++        cfg = MiniPLEConfig(
++            vocab_size=vocab_size, max_seq_len=args.seq_len,
++            ngram_mode=args.ngram_mode, ngram_buckets=args.ngram_buckets,
++            ngram_dim=args.ngram_dim,
++            ngram_bos_id=int(meta.get("bos_token_id", MiniPLEConfig.ngram_bos_id)),
++        )
+     cfg.attn_backend = args.attn
+     cfg.loss_backend = args.loss_backend
+     cfg.gradient_checkpointing = args.grad_checkpointing
+@@ -528,6 +608,14 @@ def main():
+     print(f"attention layout: {cfg.attention_pattern}")
+     print(f"attention windows: local={cfg.local_window}; global/context={cfg.max_seq_len}")
+     print(f"learned attention sinks: {cfg.n_layers * cfg.n_heads} (one logit per head)")
++    ngram_parameters = (0 if raw_model.ngram is None
++                        else sum(p.numel() for p in raw_model.ngram.parameters()))
++    if raw_model.ngram is None:
++        print("n-gram feature: off")
++    else:
++        print(f"n-gram feature: {cfg.ngram_mode}; buckets={cfg.ngram_buckets:,}; "
++              f"dim={cfg.ngram_dim}; parameters={ngram_parameters:,}")
++    check_parameter_band(raw_model.num_parameters())
+ 
+     optimizer = make_optimizer(raw_model, args, device)
+     scaler = torch.amp.GradScaler(
+@@ -612,12 +700,14 @@ def main():
+     for name, count in required_tokens.items():
+         if int(prepared_files.get(name, 0)) < count + 1:
+             raise ValueError(f"{name} needs {count + 1:,} tokens including the final next-token label; re-prepare data")
++    train_steps, lr_decay_start = resolve_training_plan(
++        args, tokens_per_step, stage1_steps, total_steps)
+     warmup_steps = max(1, math.ceil(args.warmup_tokens / tokens_per_step))
+     warmup_scheduled_tokens = warmup_steps * tokens_per_step
+-    if warmup_steps >= stage1_steps:
++    if warmup_steps >= lr_decay_start:
+         raise ValueError(
+             f"Warmup ({warmup_steps:,} steps / {warmup_scheduled_tokens:,} tokens) must finish before "
+-            f"the stable stage ends ({stage1_steps:,} steps). Reduce --warmup-tokens."
++            f"the stable stage ends ({lr_decay_start:,} steps). Reduce --warmup-tokens."
+         )
+ 
+     schedule = {
+@@ -637,6 +727,10 @@ def main():
+         "warmup_tokens_requested": args.warmup_tokens,
+         "warmup_steps": warmup_steps,
+         "warmup_scheduled_tokens": warmup_scheduled_tokens,
++        "train_steps": train_steps,
++        "lr_decay_start_step": lr_decay_start,
++        "train_scheduled_tokens": train_steps * tokens_per_step,
++        "lr_decay_start_scheduled_tokens": lr_decay_start * tokens_per_step,
+         "lr": args.lr,
+         "sampled_softmax": args.sampled_softmax,
+         "full_softmax_at_decay": args.full_softmax_at_decay,
+@@ -651,12 +745,12 @@ def main():
+ 
+     print(f"effective tokens/update: {tokens_per_step:,}")
+     print(
+-        f"stable LR: {stage1_steps:,} steps ({stage1_scheduled_tokens:,} predicted tokens; "
++        f"data stage 1: {stage1_steps:,} steps ({stage1_scheduled_tokens:,} predicted tokens; "
+         f"requested {stage1_tokens:,})"
+     )
+     print(f"data mix starts: step {mix_start_steps:,} after {mix_start_scheduled_tokens:,} tokens")
+     print(
+-        f"decay:   {decay_steps:,} steps ({decay_scheduled_tokens:,} predicted tokens; "
++        f"data 50/25/25: {decay_steps:,} steps ({decay_scheduled_tokens:,} predicted tokens; "
+         f"requested {decay_tokens:,})"
+     )
+     print(f"total:   {total_steps:,} steps ({total_scheduled_tokens:,} predicted tokens)")
+@@ -664,11 +758,16 @@ def main():
+         f"warmup:  {warmup_steps:,} steps ({warmup_scheduled_tokens:,} predicted tokens; "
+         f"requested {args.warmup_tokens:,}) -> peak LR {args.lr:.2e}"
+     )
++    print(f"training plan: LR cooldown from step {lr_decay_start:,}, stop after step "
++          f"{train_steps:,} ({train_steps * tokens_per_step:,} predicted tokens)")
++    if args.target_loss is not None:
++        print(f"target: save {target_path.name} at the first scheduled validation "
++              f"<= {args.target_loss!r}")
+     print(f"uniform-prediction NLL baseline: log(V)={math.log(vocab_size):.4f}")
+     if sampled_builder is not None:
+         transitions = schedule_transitions(
+-            total_steps, vocab_size,
+-            full_start_step=stage1_steps if args.full_softmax_at_decay else None,
++            train_steps, vocab_size,
++            full_start_step=lr_decay_start if args.full_softmax_at_decay else None,
+         )
+         summary = ", ".join(
+             f"step {start:,}: {'full' if p == 0 else f'P={p:,}'}"
+@@ -728,6 +827,22 @@ def main():
+                         f"current={schedule[key]}. Keep micro-batch, grad-accum, sequence length, "
+                         "token budgets, and warmup unchanged when resuming/branching."
+                     )
++            # Checkpoints written before the training plan existed followed the data schedule.
++            for key, data_key in (("train_steps", "total_steps"),
++                                  ("lr_decay_start_step", "stage1_steps")):
++                previous = ckpt_schedule.get(key, ckpt_schedule.get(data_key, -1))
++                if int(previous) != int(schedule[key]):
++                    raise ValueError(
++                        f"Resume training-plan mismatch for {key}: checkpoint={previous}, "
++                        f"current={schedule[key]}. Keep --train-tokens and "
++                        "--lr-decay-start-tokens unchanged."
++                    )
++            previous_target = ckpt.get("args", {}).get("target_loss")
++            if previous_target != args.target_loss:
++                raise ValueError(
++                    f"Resume target mismatch: checkpoint={previous_target}, "
++                    f"current={args.target_loss}. Keep --target-loss unchanged."
++                )
+             ckpt_lr = float(ckpt_schedule.get("lr", float("nan")))
+             if not math.isclose(ckpt_lr, float(schedule["lr"]), rel_tol=0.0, abs_tol=1e-12):
+                 raise ValueError(
+@@ -761,7 +876,7 @@ def main():
+         print(f"compiling model with torch.compile(mode={args.compile_mode!r}) ...")
+         model = compile_training_model(raw_model, args.compile_mode)
+ 
+-    if start_step > total_steps:
++    if start_step > train_steps:
+         raise ValueError("Checkpoint is already beyond the final update")
+ 
+     raw_model.train()
+@@ -772,13 +887,14 @@ def main():
+     recent_steps = 0
+     window_tokens = 0
+     window_start = time.perf_counter()
+-    log_metrics(args.out_dir, "start", step=start_step, total_steps=total_steps,
++    log_metrics(args.out_dir, "start", step=start_step, total_steps=train_steps,
+                 resume=str(args.resume) if args.resume else None,
+                 args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+-                model_config=asdict(cfg), schedule=schedule)
++                model_config=asdict(cfg), schedule=schedule,
++                parameters=raw_model.num_parameters(), ngram_parameters=ngram_parameters)
+ 
+-    for step in range(start_step, total_steps):
+-        lr_stage = "stable" if step < stage1_steps else "decay"
++    for step in range(start_step, train_steps):
++        lr_stage = "stable" if step < lr_decay_start else "decay"
+         if step < mix_start_steps:
+             data_stage = "L2"
+         elif step < stage1_steps:
+@@ -794,8 +910,8 @@ def main():
+ 
+         lr_factor = wsd_lr(
+             step,
+-            total_steps,
+-            stage1_steps,
++            train_steps,
++            lr_decay_start,
+             1.0,
+             warmup_steps,
+         )
+@@ -807,8 +923,8 @@ def main():
+         loss_accum = torch.zeros((), device=device, dtype=torch.float32)
+         requested_p = (
+             pr360_candidate_count(
+-                step, total_steps, vocab_size,
+-                full_start_step=stage1_steps if args.full_softmax_at_decay else None,
++                step, train_steps, vocab_size,
++                full_start_step=lr_decay_start if args.full_softmax_at_decay else None,
+             )
+             if sampled_builder is not None else 0
+         )
+@@ -863,8 +979,13 @@ def main():
+             tok_s = window_tokens / max(elapsed, 1e-9)
+             avg_loss = float((recent_loss / max(1, recent_steps)).item())
+             mem = ""
++            memory_record = {}
+             if device.type == "cuda":
+-                mem = f" | peak {torch.cuda.max_memory_allocated()/2**30:.2f} GiB"
++                memory_record = {
++                    "peak_allocated_gib": torch.cuda.max_memory_allocated() / 2**30,
++                    "peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
++                }
++                mem = f" | peak {memory_record['peak_allocated_gib']:.2f} GiB"
+                 torch.cuda.reset_peak_memory_stats()
+             processed = (step + 1) * tokens_per_step
+             p_min = min(actual_candidate_counts)
+@@ -874,7 +995,7 @@ def main():
+                 f"P={p_min:,}" if p_min == p_max else f"P={p_min:,}-{p_max:,}"
+             )
+             print(
+-                f"step {step+1:6d}/{total_steps} | {stage:18s} | "
++                f"step {step+1:6d}/{train_steps} | {stage:18s} | "
+                 f"tokens {processed/1e6:7.1f}M | loss {avg_loss:.4f} | "
+                 f"lr {lr:.2e} | grad {float(grad_norm):.2f} | "
+                 f"softmax {softmax_status} | {tok_s:,.0f} tok/s{mem}"
+@@ -882,7 +1003,7 @@ def main():
+             log_metrics(args.out_dir, "train", step=step + 1, tokens=processed,
+                         stage=stage, loss=avg_loss, averaged_steps=recent_steps,
+                         lr=lr, grad_norm=float(grad_norm), tokens_per_second=tok_s,
+-                        candidate_min=p_min, candidate_max=p_max,
++                        candidate_min=p_min, candidate_max=p_max, **memory_record,
+                         **{"muon_lr": optimizer.param_groups[0]["lr"],
+                            **optimizer.diagnostics()})
+             recent_loss.zero_()
+@@ -890,7 +1011,7 @@ def main():
+             window_tokens = 0
+             window_start = time.perf_counter()
+ 
+-        if (args.eval_interval > 0 and (step + 1) % args.eval_interval == 0) or step + 1 == total_steps:
++        if (args.eval_interval > 0 and (step + 1) % args.eval_interval == 0) or step + 1 == train_steps:
+             # Avoid compiling a second train/eval graph and a partial-batch graph.
+             val_loss = evaluate(raw_model, val_loader, args.eval_sequences, device, dtype)
+             print(f"  validation L2 loss: {val_loss:.4f} | ppl {math.exp(min(val_loss, 20)):.2f}")
+@@ -898,6 +1019,20 @@ def main():
+                         tokens=(step + 1) * tokens_per_step, loss=val_loss,
+                         perplexity=math.exp(min(val_loss, 20)),
+                         sequences=args.eval_sequences, full_vocabulary=True)
++            # Only scheduled validations count; no interpolation between them.
++            if (args.target_loss is not None and not target_saved
++                    and val_loss <= args.target_loss):
++                save_checkpoint(
++                    target_path, raw_model, optimizer, step,
++                    all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader,
++                                      val_loader, sampled_builder),
++                    args, schedule, scaler,
++                )
++                log_metrics(args.out_dir, "target_reached", step=step + 1,
++                            tokens=(step + 1) * tokens_per_step, loss=val_loss,
++                            target=args.target_loss, checkpoint=str(target_path))
++                target_saved = True
++                print(f"TARGET REACHED at step {step + 1:,}: saved {target_path}")
+ 
+         if step + 1 == mix_start_steps and mix_start_steps < stage1_steps:
+             branch_path = args.out_dir / "mix_start.pt"
+@@ -909,7 +1044,7 @@ def main():
+             print(f"saved data-mixture branch checkpoint: {branch_path}")
+ 
+         # Save the learning-rate cooldown point once.
+-        if step + 1 == stage1_steps:
++        if step + 1 == lr_decay_start:
+             branch_path = args.out_dir / "stage1_end.pt"
+             save_checkpoint(
+                 branch_path,
+@@ -932,10 +1067,10 @@ def main():
+ 
+     states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
+     final_path = args.out_dir / "final_l3_mix.pt"
+-    save_checkpoint(final_path, raw_model, optimizer, total_steps - 1, states, args, schedule, scaler)
++    save_checkpoint(final_path, raw_model, optimizer, train_steps - 1, states, args, schedule, scaler)
+     print(f"saved {final_path}")
+-    log_metrics(args.out_dir, "complete", step=total_steps,
+-                tokens=total_steps * tokens_per_step, checkpoint=str(final_path))
++    log_metrics(args.out_dir, "complete", step=train_steps,
++                tokens=train_steps * tokens_per_step, checkpoint=str(final_path))
+ 
+ 
+ if __name__ == "__main__":

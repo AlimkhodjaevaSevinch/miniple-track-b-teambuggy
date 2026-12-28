@@ -1,0 +1,165 @@
+{
+  "schema_version": 1,
+  "status": "complete",
+  "track": "B",
+  "run_name": "candidate_seed1337",
+  "hypothesis": "A 2.703B-token WSD plan with layer-0 Value Residual (+17 scalar parameters) reaches frozen validation CE <= 3.0081611946225166 with fewer tokens than the reference 3.00B control (see submission/PROPOSAL.md).",
+  "code_revision_or_patch": "spindro/miniple-challenge v1.0.2 + track_b_3090 value_residual (model.py sha256 7bfedbc0aa39da3fc032805ad09128dc06f7f682440dd49fee544dc79e6e0be5; train.py sha256 a0200cb5135050d5a3cbfc556ca58560b5c7f2d3c6fc5b0813bf5a108aad86b0)",
+  "command": "GPU_ID=0 bash scripts/run_track_b.sh candidate",
+  "seed": 1337,
+  "starting_condition": "random initialization",
+  "base_checkpoint_sha256": null,
+  "inherited_training_tokens": null,
+  "parameters": {
+    "unique_total_during_training": 146496033,
+    "trainable": 146496033,
+    "active_per_token": 108748449,
+    "auxiliary": 0,
+    "deployed": 146496033
+  },
+  "data": {
+    "manifest": "results/track_b/data_metadata.json (sha256 4f613f398f2011aaf00177d7621598b071962ab268580a6f8f16b1f5e892435a)",
+    "tokenizer_sha256": "78025606dd6a505cd74f4b187866bf5540ee83239131aa2f1ddefdfd2e104272",
+    "validation_sha256": "cd9b0e5cbf20e45922905d249a1dfe397d66abe886aa622d2632eaeb604e81a8",
+    "sources_and_revisions": [
+      "openbmb/Ultra-FineWeb@02c85641e3d19a854be2e09139c25adaa9518063",
+      "openbmb/Ultra-FineWeb-L3@bc3b1ba986fcaef6871b9790a413b16267c2de0f"
+    ],
+    "mixture_by_token_count": {
+      "L2": 2251653120,
+      "QA": 225853440,
+      "style": 225853440
+    },
+    "nonpadding_token_exposures": 2703360000,
+    "replayed_tokens": 0,
+    "auxiliary_prediction_events": 0,
+    "sft_unmasked_response_tokens": null
+  },
+  "training": {
+    "effective_batch_tokens": 163840,
+    "context_length": 2048,
+    "optimizer_and_schedule": "Muon 8e-4 + AdamW 6e-4 (v_lambda in AdamW, wd=0.0); warmup 62 updates; linear cooldown to zero; 16,500 updates, cooldown from 11,550; PR360 sampled softmax (P=10,240 -> P=14,336 at 9,405 -> full vocab at 11,550)",
+    "precision": "BF16 (torch.bfloat16 autocast, FlashAttention-2, Liger Kernel)",
+    "eval_grid_tokens": 40960000,
+    "all_attempts_gpu_hours": 29.76
+  },
+  "evaluation": {
+    "final_ce": 3.0155925303697586,
+    "target_ce": 3.0081611946225166,
+    "target_reached": false,
+    "preceding_evaluation": null,
+    "qualifying_evaluation": null,
+    "actual_evaluation_token_positions": [
+      40960000, 81920000, 122880000, 163840000, 204800000, 245760000, 286720000, 327680000,
+      368640000, 409600000, 450560000, 491520000, 532480000, 573440000, 614400000, 655360000,
+      696320000, 737280000, 778240000, 819200000, 860160000, 901120000, 942080000, 983040000,
+      1024000000, 1064960000, 1105920000, 1146880000, 1187840000, 1228800000, 1269760000, 1310720000,
+      1351680000, 1392640000, 1433600000, 1474560000, 1515520000, 1556480000, 1597440000, 1638400000,
+      1679360000, 1720320000, 1761280000, 1802240000, 1843200000, 1884160000, 1925120000, 1966080000,
+      2007040000, 2048000000, 2088960000, 2129920000, 2170880000, 2211840000, 2252800000, 2293760000,
+      2334720000, 2375680000, 2416640000, 2457600000, 2498560000, 2539520000, 2580480000, 2621440000,
+      2662400000, 2703360000
+    ],
+    "checkpoint_sha256": "6d3a1302e6fdfb6290de5062f832756fab4492fd45905a40303dc3b5b6113ff6",
+    "benchmark_outputs": [
+      {
+        "task": "hellaswag",
+        "metric": "acc_norm",
+        "value": 0.3293168691495718,
+        "stderr": 0.0046900470217194215,
+        "acc": 0.2956582354112727,
+        "acc_stderr": 0.00455405453769212,
+        "sample_len": 10042,
+        "truncated_requests": 0,
+        "revision": "Rowan/hellaswag@218ec52e09a7e7462a5400043bb9a69a41d06b76"
+      },
+      {
+        "task": "piqa",
+        "metric": "acc",
+        "value": 0.6409140369967355,
+        "stderr": 0.011192949073844181,
+        "acc_norm": 0.6284004352557128,
+        "acc_norm_stderr": 0.011274603006724924,
+        "sample_len": 1838,
+        "truncated_requests": 0,
+        "revision": "baber/piqa@142f6d7367fd9877f0fb3b5734ea6a545f54cdd1"
+      },
+      {
+        "task": "arc_easy",
+        "metric": "acc",
+        "value": 0.5315656565656566,
+        "stderr": 0.0102393176031995,
+        "acc_norm": 0.4663299663299663,
+        "acc_norm_stderr": 0.010236494647406535,
+        "sample_len": 2376,
+        "truncated_requests": 0,
+        "revision": "allenai/ai2_arc@210d026faf9955653af8916fad021475a3f00453"
+      },
+      {
+        "task": "arc_challenge",
+        "metric": "acc_norm",
+        "value": 0.25170648464163825,
+        "stderr": 0.012682496334042911,
+        "acc": 0.2354948805460751,
+        "acc_stderr": 0.01239945185500478,
+        "sample_len": 1172,
+        "truncated_requests": 0,
+        "revision": "allenai/ai2_arc@210d026faf9955653af8916fad021475a3f00453"
+      }
+    ],
+    "task_specific_outputs": [
+      {
+        "name": "val_l2_perplexity",
+        "value": 20.401175676076093,
+        "validation_tokens": 262144,
+        "full_vocabulary": true
+      },
+      {
+        "name": "delta_final_ce_vs_ablation",
+        "value": -0.0046027973294258
+      },
+      {
+        "name": "steps_beating_ablation_ce",
+        "value": "66/66"
+      }
+    ],
+    "test_set_status": "no instructor test set; development-set only (val_l2.bin + public zero-shot suites)"
+  },
+  "timing": {
+    "definition": "Wall-clock seconds from start event to complete event in metrics.jsonl (includes periodic validations and checkpoint writes); target was not reached.",
+    "process_to_target_seconds": null,
+    "training_start_to_target_seconds": null,
+    "total_wall_seconds": 34525.269832611084,
+    "total_wall_hours": 9.590352731280857,
+    "median_tokens_per_second": 82207.55224749858,
+    "compile_cache_policy": "default PyTorch Inductor/Triton cache reused from gpu_pilot on same container; torch.compile max-autotune-no-cudagraphs active",
+    "segments_and_interruptions": [
+      "single uninterrupted run (2026-12-11 23:40 UTC to 2026-12-12 09:16 UTC), 0 restarts, 0 replayed tokens"
+    ],
+    "preprocessing_seconds": 3040,
+    "peak_allocated_gib": 19.58168077468872,
+    "peak_reserved_gib": 20.740234375
+  },
+  "environment": {
+    "gpu_model_and_uuid": "NVIDIA GeForce RTX 3090 (UUID GPU-d87e9092-a958-dca8-8eee-309df6f0d1f9, 24576 MiB)",
+    "gpu_power_clock_policy": "350.00 W default stock limit; no manual overclock",
+    "driver_cuda_pytorch": "NVIDIA Driver 595.99.02; CUDA 12.8; torch 2.8.0+cu128; flash_attn 2.8.3.post1; liger_kernel 0.8.4",
+    "package_versions_file": "results/track_b/runs/candidate_seed1337/environment.json",
+    "cpu_ram_storage": "Linux 6.8.0-138-generic x86_64 (Ubuntu 24.04.5 LTS), 128 vCPUs, 47.24 GiB free NVMe recorded post-run",
+    "compile_and_thread_settings": "torch.compile(mode='max-autotune-no-cudagraphs'), OMP_NUM_THREADS=6"
+  },
+  "correctness_checks": [
+    "94/94 unit & integration tests PASS on MacBook M1 (25.45s) and RTX 3090 (21.521s)",
+    "check_starter.py PASS; verify_artifacts.py --checkpoints none PASS (3 frozen files)",
+    "RTX 5080 11-variant 8.3M pilot tournament: value_residual ranked #1 contender (-0.04046 nats vs ablation, +5 scalars)",
+    "RTX 3090 gpu_pilot_track_b.sh PASS (<23 GiB peak VRAM, 0 warnings)",
+    "RTX 3090 check_cached_generation.py on value_residual pilot: PASS (greedy agreement 32/32; largest logit gap 0.0000)",
+    "val_l2.bin SHA256 exact match cd9b0e5cbf20e45922905d249a1dfe397d66abe886aa622d2632eaeb604e81a8"
+  ],
+  "limitations": [
+    "Track B target 3.0081611946225166 not reached (final CE 3.0155925, +0.007431 nats; verdict not_reached)",
+    "single seed (1337): preliminary",
+    "2.703B plan cut 9.9% of tokens (~0.0118 nat cost) while value_residual recovered 39.0% (~0.0046 nats / ~116M token-equivalent)",
+    "development-set only (no hidden instructor test set)"
+  ]
+}
