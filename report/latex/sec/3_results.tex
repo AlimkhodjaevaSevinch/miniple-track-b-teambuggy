@@ -1,0 +1,57 @@
+\section{Results}
+\label{sec:results}
+
+\paragraph{Setup and verification}
+Full 146.5M runs trained on rented 1$\times$ RTX~3090 (24\,GB) GPUs using BF16, FlashAttention-2, Liger Kernel, \texttt{torch.compile}, and Muon~\cite{liu2025muon}+AdamW. The corpus was built from pinned \texttt{openbmb/Ultra-FineWeb} and \texttt{Ultra-FineWeb-L3} revisions (\texttt{seed=1337}). We ran all three arms for \textbf{seed~1337} on a 350\,W host, then replicated \texttt{candidate+ablation} for \textbf{seed~1338} on a 300\,W host. Pinning \texttt{tokenizers==0.23.3} ensured all six binary corpus files matched SHA256 bit-for-bit across both hosts. Before training, we passed \texttt{check\_starter.py}, \texttt{verify\_artifacts.py}, 94/94 unit tests, 24/24 mutation checks, \texttt{gpu\_pilot\_track\_b.sh} ($<23$\,GiB VRAM), and CUDA cached generation parity (32/32 greedy matches, 0.0000 max logit gap). All runs finished with 0 restarts and 0 replayed tokens.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/two_seed_ce_diff.png}
+  \caption{Validation CE difference (\texttt{candidate}$-$\texttt{ablation}) on frozen \texttt{val\_l2.bin} across two independent seeds. Negative values favor Value Residual: it wins 66/66 checks on seed~1337 and 65/66 on seed~1338 (the only loss is at update 1,000).}
+  \label{fig:ce_diff}
+\end{figure}
+
+\begin{table}[t]
+  \caption{RTX~3090 validation CE (\texttt{val\_l2.bin}, full vocabulary) and compute. Target $\mathrm{CE}\le 3.008161$ was not reached.}
+  \label{tab:main}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}lrrrrr@{}}
+    \toprule
+    Run (Seed) & Tok. & h & tok/s & Final CE & $\Delta$ vs abl. \\
+    \midrule
+    \texttt{control} (1337) & 3.00B & 10.60 & 82.4k & 3.008384 & $-0.011811$ \\
+    \texttt{candidate} (1337) & 2.70B & 9.59 & 82.2k & \textbf{3.015593} & \textbf{$-0.004603$} \\
+    \texttt{ablation} (1337) & 2.70B & 9.57 & 82.3k & 3.020195 & $0.000000$ \\
+    \texttt{candidate} (1338) & 2.70B & 11.59 & 67.9k & \textbf{3.013297} & \textbf{$-0.005316$} \\
+    \texttt{ablation} (1338) & 2.70B & 11.63 & 67.6k & 3.018612 & $0.000000$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Validation and downstream performance}
+Table~\ref{tab:main} and Figure~\ref{fig:ce_diff} summarize the full-scale runs. Value Residual lowered validation CE across \textbf{131/132 evaluations (99.2\%)} with mean curve gains of $-0.006754$ (1337) and $-0.006590$ (1338) nats, virtually identical throughput ($<0.5\%$ difference), and $+0.33$\,GiB peak VRAM (19.58 vs.\ 19.25\,GiB). On full zero-shot benchmarks (15,428 examples, Table~\ref{tab:bench}), the two-seed \texttt{candidate} mean was higher than \texttt{ablation} on HellaSwag (+0.44\%) and ARC-Challenge (+0.73\% \texttt{acc\_norm}; raw \texttt{acc} 23.51\% vs.\ 22.01\%) and close to the historical 3B reference on HellaSwag and PIQA using 9.9\% fewer tokens. All these gaps are within about one standard error (0.5--1.3 points), so they support but do not establish the CE result.
+
+\begin{table}[t]
+  \caption{Zero-shot accuracy (\%) on \texttt{final\_l3\_mix.pt} (full datasets, 0 truncated requests). 2-seed means compare \texttt{cand}/\texttt{abl}.}
+  \label{tab:bench}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    Task (metric) & \texttt{cand} mean & \texttt{abl} mean & \texttt{ctrl} 1337 & Hist.\ 3B \\
+    \midrule
+    HellaSwag (\texttt{acc\_n}) & \textbf{33.01} & 32.56 & 32.91 & 32.95 \\
+    PIQA (\texttt{acc}) & 64.47 & 64.50 & 63.93 & 64.15 \\
+    ARC-Easy (\texttt{acc}) & 53.18 & 53.16 & 54.55 & 54.59 \\
+    ARC-Ch.\ (\texttt{acc\_n}) & \textbf{26.07} & 25.34 & 26.11 & 26.88 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Why the target was missed and limitations}
+Cutting 296.55M tokens (9.9\%) cost $+0.011811$ nats (\texttt{control}$\to$\texttt{ablation}, seed~1337). Value Residual recovered \textbf{39.0\%} of that deficit ($\sim$116M tokens, or $\sim$3.9\% of 3B)---clear and repeatable, but too small for a 9.9\% cut. Moreover, the fresh 3B \texttt{control} landed $+0.000223$ nats above the historical target, likely because our reconstructed training slices differ slightly from the original ones. Notably, relative gap recovery attenuated from 68.1\% in the 6-layer 8.3M pilot to 39.0\% in the 18-layer 146.5M run, highlighting the value of conservative pilot-to-3B scaling.
+
+Key limitations: (1) \texttt{control} was skipped for seed~1338 for budget; (2) on seed~1338, step-1 loss differed by $9.5\times10^{-7}$ (1 float32 ULP, most likely from \texttt{torch.compile} kernel fusion); (3) upstream \texttt{tokenizers~1.0.0} removed \texttt{get\_vocab\_size()}, requiring a pin to \texttt{0.23.3} for exact reproducibility; (4) development-set evaluations only. Total cloud spend was \textbf{$\sim$\$14.1} (\$7.84 for seed~1337, $\sim$\$6.3 for seed~1338 incl.\ an aborted high-bandwidth host at $\sim$\$0.45; 53.0 training GPU-hours; RTX~5080 pilot \$0), and all rented instances were destroyed. Our next step would test Value Residual on a calibrated $\sim$2.88B-token plan ($\sim$4\% cut) matching its measured savings.

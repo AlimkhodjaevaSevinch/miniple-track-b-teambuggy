@@ -1,0 +1,38 @@
+\section{Evaluated Approaches}
+\label{sec:approaches}
+
+\paragraph{Shorter WSD training plan}
+In \texttt{train.py}, we decouple the \emph{data schedule} (which batches are read; mixture transitions stay fixed at updates 9,155 and 12,817 for all arms) from the \emph{training plan} (learning-rate cooldown and stopping update). Our short plan reads an exact prefix of the 3B data stream for 16,500 updates (2.703B tokens), moving linear cooldown and full-vocabulary softmax from update 12,817 to 11,550 following the constant-plus-cooldown WSD strategy~\cite{hagele2024scaling}. Peak learning rates (Muon $8\times10^{-4}$, AdamW $6\times10^{-4}$) and batch size (163,840 tokens) are unchanged.
+
+\paragraph{Pilot tournament and rejected ideas}
+Our initial candidate was a causal hashed bigram table~\cite{roy2022ngrammer} prepended to the residual stream. Although sound in code, it added 8.43M parameters (+5.75\%), making it hard to separate context gains from raw capacity. Before renting RTX~3090 hours, we ran an \textbf{11-variant scaled tournament} (8.3M parameters, 13.3M short vs.\ 14.7M full tokens, seed~1337) on a local RTX~5080 (16\,GB, BF16, \texttt{sdpa}). Table~\ref{tab:pilot} summarizes the key contenders.
+
+\begin{table}[t]
+  \caption{Selected results from the 11-variant RTX~5080 pilot (8.3M scale, seed~1337; $\Delta$ is final CE minus \texttt{ablation}).}
+  \label{tab:pilot}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lrrr@{}}
+    \toprule
+    Variant & Params & Final CE & $\Delta$ vs abl. \\
+    \midrule
+    \texttt{control} (100\% plan) & 8.26M & 5.1601 & $-0.0594$ \\
+    \textbf{\texttt{value\_residual} (+5)} & \textbf{8.26M} & \textbf{5.1791} & \textbf{$-0.0405$} \\
+    \texttt{mtp2} ($t{+}2$ aux.\ head) & 8.31M & 5.2032 & $-0.0163$ \\
+    \texttt{danik\_bigram} (+5.75\%) & 8.79M & 5.2134 & $-0.0061$ \\
+    \texttt{ablation} (90\% plan) & 8.26M & 5.2195 & $0.0000$ \\
+    \texttt{global\_rope} & 8.26M & 5.2251 & $+0.0056$ \\
+    \texttt{full\_softmax} (PR360 off) & 8.26M & 5.2356 & $+0.0161$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The pilot quickly eliminated weak options: \texttt{mtp2} slowed training by $2.3\times$; \texttt{danik\_bigram} delivered $6.6\times$ smaller gains than Value Residual while adding a capacity confound; enabling RoPE on global layers 1--2 (\texttt{global\_rope}) hurt CE, validating MiniPLE's hybrid NoPE design~\cite{kazemnejad2023nope}; and disabling PR~\#360 sampled softmax (\texttt{full\_softmax}) both worsened CE ($+0.0161$) and nearly halved speed, suggesting it acts as useful regularization. Other tested variants (\texttt{bigram\_trigram}, \texttt{sqrt\_cooldown}, \texttt{combo\_best}, \texttt{ablation\_unigram}) also trailed Value Residual.
+
+\paragraph{Final method: Layer-0 Value Residual}
+Following ResFormer~\cite{zhou2024resformer}, each attention layer $l \in \{1,\dots,17\}$ mixes its projected value tensor $V_l$ with layer~0's values $V_0$ via a learned scalar gate $\lambda_l$:
+\begin{equation}
+  V_l \leftarrow V_l + \tanh(\lambda_l)\,(V_0 - V_l), \qquad \lambda_l^{(0)} = 0.
+\end{equation}
+At initialization, $\tanh(0)=0$ yields the exact stock MiniPLE function with zero extra RNG draws. The 17 scalars sit in AdamW (\texttt{weight\_decay=0.0}), giving 146,496,033 parameters vs.\ 146,496,016 baseline (+0.00001\%), eliminating any capacity confound. During KV-cached decoding (\texttt{forward\_cached}), mixing happens before writing into \texttt{kv\_cache}, keeping exact parity with full recomputation and adding 0~bytes of cache memory.

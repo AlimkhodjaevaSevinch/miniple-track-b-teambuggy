@@ -1,0 +1,6 @@
+\section{Introduction}
+\label{sec:intro}
+
+The MiniPLE Challenge evaluates controlled, reproducible research on a 146.5M-parameter causal language model targeting a single RTX~3090 (24\,GB) GPU~\cite{miniple2026}. All experiments keep the tokenizer and validation split (\texttt{val\_l2.bin}) frozen and report full-vocabulary next-token cross-entropy (CE) on identical evaluation grids.
+
+We first explored Track~A but chose \textbf{Track~B} (token efficiency from random initialization), because it offers a crisper scientific test: shorten the training budget to 2,703,360,000 predicted tokens ($90.1\%$ of the 2,999,910,400-token baseline) and ask whether an architectural change recovers the lost quality. To prevent post-hoc tuning, we pre-registered our hypothesis, metrics, and decision rule before renting cloud compute. A run only counts as \texttt{supported} if the candidate crosses $\mathrm{CE} \le 3.0081611946225166$ at a scheduled 250-update validation (no interpolation) earlier than both the fresh 3B control and an equal-token ablation. While the final verdict is \texttt{not\_reached}, our two-seed controlled ablation cleanly isolates a consistent, zero-overhead gain from layer-0 Value Residual connections.
